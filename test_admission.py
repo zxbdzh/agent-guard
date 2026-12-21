@@ -1,0 +1,218 @@
+"""双名额的隔离回放；只用临时队列和模拟采样，不启动真实项目。"""
+import io
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+
+import agent_guard as g
+import guard_cli as cli
+
+
+class Admission(unittest.TestCase):
+    def setUp(self):
+        self.db = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'guard.db'
+        self.t, self.free, self.cpu, self.disk = 0, 18, 45, 60
+        self.sender = g.identity(os.getpid())
+        self.enterContext(patch('agent_guard.sample', lambda: [self.t, (100-self.cpu)*self.t, 100*self.t, self.free]))
+        self.enterContext(patch('agent_guard.disks', lambda: {} if self.disk is None else
+                                {'0': [self.t*(100-self.disk), self.t*100]}))
+
+    def ticket(self, name, kind='medium:go'):
+        return g.Ticket(kind, path=self.db, project=[name] if name else None, requester=self.sender)
+
+    def advance(self, item, until):
+        while self.t < until:
+            self.t += 5
+            if not item.poll():
+                return self.t
+
+    def start(self, kind='go'):
+        first = self.ticket('A', kind)
+        self.assertTrue(first.poll())
+        self.assertEqual(self.advance(first, 15), 15)
+        return first
+
+    def decide(self, item, active, action='allow'):
+        g.pair_request('ask', item.id, active.id, self.sender, self.db)
+        self.assertIn('原对话', item.poll())
+        g.pair_request(action, item.id, active.id, self.sender, self.db)
+
+    def test_only_this_pair_gets_two_slots(self):
+        a, b, c = self.start(), self.ticket('B'), self.ticket('C')
+        self.assertTrue(b.poll())
+        self.decide(b, a)
+        self.assertEqual(self.advance(b, 55), 50)
+        self.assertIn('两个名额', c.poll())
+        with patch('guard_panel.avd_status'), patch('guard_panel.job_usage', return_value={'processes': 1}):
+            rows = g.status(self.db, panel=True)['tasks']
+        self.assertEqual([r['state'] for r in rows], ['running','running','queued'])
+        self.assertEqual(['job' in r for r in rows], [True,True,False])
+        self.assertTrue(all('project' not in r and 'ref' not in r and 'requester' not in r for r in rows))
+        self.free = 10
+        self.assertIsNone(self.advance(c, 65))
+        self.assertEqual(sum(r['state']=='running' for r in g.status(self.db)['tasks']), 2)
+        a.close()
+        self.decide(c, b)
+        self.assertIsNone(self.advance(c, 90))
+        self.free = 19
+        self.assertIsNone(self.advance(c, 145))
+        self.assertEqual(self.advance(c, 160), 155)
+
+    def test_one_yield_and_no_repeated_allow(self):
+        a, b, c, d = self.start(), self.ticket('B','go'), self.ticket('C'), self.ticket('D')
+        self.assertIn('大任务', b.poll())
+        self.assertTrue(c.poll())
+        self.assertTrue(d.poll())
+        self.decide(c, a)
+        with self.assertRaises(ValueError):
+            g.pair_request('allow', c.id, a.id, self.sender, self.db)
+        self.assertEqual(self.advance(c, 60), 50)
+        self.assertEqual([q['ref'] for q in g.status(self.db)['tasks']], [a.id,c.id,b.id,d.id])
+        c.close()
+        self.assertIn('让过一次', d.poll())
+        with self.assertRaises(ValueError):
+            self.decide(d, a)
+        a.close()
+        self.assertFalse(b.poll())
+
+    def test_no_answer_denial_or_stale_answer_keeps_one_request(self):
+        a, b = self.start(), self.ticket('B')
+        self.assertTrue(b.poll())
+        for action, sender in [('ask',[5,6]), ('allow', self.sender), ('ask', None)]:
+            with self.assertRaises(ValueError):
+                g.pair_request(action, b.id, a.id, sender, self.db)
+        self.assertIsNone(self.advance(b, 65))
+        self.decide(b, a, 'deny')
+        self.assertIsNone(self.advance(b, 75))
+        a.close()
+        self.assertFalse(b.poll())
+        with self.assertRaises(ValueError):
+            g.pair_request('allow', b.id, a.id, self.sender, self.db)
+        self.assertEqual([q['ref'] for q in g.status(self.db)['tasks']], [b.id])
+
+    def test_load_gaps_or_incomplete_disks_restart_stability(self):
+        a, b = self.start('medium:go'), self.ticket('B','cargo')
+        b.poll()
+        self.decide(b, a)
+        self.assertIsNone(self.advance(b, 40))
+        self.t = 60
+        self.assertTrue(b.poll())
+        self.assertIsNone(self.advance(b, 95))
+        self.disk = None
+        self.assertIsNone(self.advance(b, 100))
+        self.disk = 60
+        self.assertIsNone(self.advance(b, 140))
+        self.free = 17.99
+        self.assertTrue(b.poll())
+        self.free = 18
+        self.assertEqual(self.advance(b, 180), 175)
+
+    def test_high_cpu_or_disk_cannot_fill_second_slot(self):
+        for cpu, disk in ((45.1, 60), (45, 60.1)):
+            self.t, self.cpu, self.disk = 0, cpu, disk
+            a, b = self.start(), self.ticket('B')
+            b.poll()
+            self.decide(b, a)
+            self.assertIsNone(self.advance(b, 85))
+            a.close()
+            self.assertFalse(b.poll())
+            b.close()
+
+    def test_no_overlap_same_repository_unknown_large_or_vm(self):
+        a = self.start()
+        for item in [self.ticket('A'), self.ticket(None), self.ticket('B','go'), self.ticket('C','avd'),
+                     self.ticket('D','virtualbox')]:
+            self.assertTrue(item.poll())
+            with self.assertRaises(ValueError):
+                self.decide(item, a)
+            item.close()
+        with g.transaction(self.db) as state:
+            state['queue'][0].pop('project')  # 升级前的记录
+        b = self.ticket('B')
+        self.assertIn('归属', b.poll())
+        with self.assertRaises(ValueError):
+            self.decide(b, a)
+
+    def test_command_scope_and_service_boundary(self):
+        for command, medium, expected in [(['go','test','./pkg'],False,'medium'),
+                (['npm','run','dev'],True,'service'), (['python','-m','pytest','test_a.py'],False,'medium'),
+                (['pnpm','exec','vitest','run','a.test.ts'],False,'medium'),
+                (['node','--test','test/resources.test.mjs'],False,'medium'),
+                (['python','-B','-m','unittest','test_guard.Guard.test_queue'],False,'medium'),
+                (['python','-m','unittest','test_guard','test_avd.ColdStart.test_cancel'],True,'medium'),
+                (['python','-m','unittest','discover'],True,'heavy'),
+                (['node','--test'],True,'heavy'), (['node','build.js','test_util.js'],True,'heavy'),
+                (['python','build.py','test_guard.py'],True,'heavy'),
+                (['python','-B','-m','pytest','test_guard.py'],False,'medium'),
+                (['node','test_hooks.mjs'],True,'medium'), (['python','test_guard.py'],True,'medium'),
+                (['npm','run','build:prod'],True,'heavy'), (['vite','--host'],True,'service'),
+                (['python','-m','http.server','8000'],False,'service'),
+                (['go','test','./...'],True,'heavy'), (['gradlew.bat',':app:assembleDebug'],True,'heavy'),
+                (['npm','run','build'],True,'heavy'), (['mystery','short'],True,'heavy'),
+                (['cargo','test','--workspace'],True,'heavy'), (['go','test','./a'],True,'medium')]:
+            self.assertEqual(cli.workload(command, medium, False), expected, command)
+        with self.assertRaises(ValueError):
+            cli.workload(['npm','run','build'], False, True)
+        self.assertIsNone(cli.project_keys(['go','-C','another','test']))
+
+    def test_two_medium_and_stale_partner(self):
+        a, b, c = self.start('medium:go'), self.ticket('B'), self.ticket('C')
+        b.poll()
+        self.decide(b, a)
+        self.assertEqual(self.advance(b, 55), 50)
+        self.assertIn('两个名额', c.poll())
+        a.close()
+        g.pair_request('ask', c.id, b.id, self.sender, self.db)
+        b.close()
+        with self.assertRaises(ValueError):
+            g.pair_request('allow', c.id, b.id, self.sender, self.db)
+        self.assertFalse(c.poll())
+
+    def test_requester_must_belong_to_original_terminal(self):
+        with (patch.dict(os.environ, HC_TERMINAL_ID='t12'), patch('guard_cli.parent_pid', return_value=None),
+              patch('guard_cli.subprocess.check_output', return_value=b'{"address":"t12","state":"live","pid":0}')):
+            self.assertIsNone(cli.requester())
+
+    def test_project_root_is_execution_directory_not_an_alias(self):
+        with patch('guard_cli.os.chdir') as cd, patch('guard_cli.run', return_value=0) as start:
+            cli.main(['run','--project',str(Path.cwd()),'--medium','--','go','test','./pkg'])
+            cd.assert_called_once_with(str(Path.cwd()))
+            start.assert_called_once_with(['go','test','./pkg'],medium=True)
+            with self.assertRaises(ValueError):
+                cli.main(['run','--project','other','--','go','test','./pkg'])
+
+    def test_two_waiters_cannot_claim_same_slot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        a = self.start()
+        b, c = self.ticket('B'), self.ticket('C')
+        b.poll()
+        c.poll()
+        self.assertEqual(g.status(self.db)['tasks'][1]['pairWith'], a.id)
+        self.decide(b, a)
+        self.assertIsNone(self.advance(b, 45))
+        self.t = 50
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            reasons = list(workers.map(lambda q: q.poll(), (b, c)))
+        self.assertFalse(reasons[0])
+        self.assertTrue(reasons[1])
+        self.assertEqual([q['state'] for q in g.status(self.db)['tasks']], ['running','running','queued'])
+
+    def test_medium_waits_for_exit(self):
+        with (patch('guard_cli.Ticket') as ticket, patch('guard_cli.wait_for_turn'),
+              patch('guard_cli.inherited_slot', return_value=False),
+              patch('guard_cli.cap_job', return_value=(None,1250)), patch('guard_cli.workspace', return_value=(Path.cwd().stat(),None)),
+              patch('guard_cli.project_keys', return_value=None), patch('guard_cli.subprocess.Popen') as spawn,
+              redirect_stderr(io.StringIO())):
+            spawn.return_value.wait.return_value = 7
+            self.assertEqual(cli.run([sys.executable,'-m','pytest','test_a.py'], medium=True), 7)
+            spawn.return_value.wait.assert_called_once_with()
+            self.assertTrue(ticket.call_args.args[0].startswith('medium:'))
+            ticket.return_value.close.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()

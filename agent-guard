@@ -1,0 +1,5 @@
+#!python -I -S -B -X utf8
+import pathlib
+import runpy
+
+runpy.run_path(str(pathlib.Path(__file__).resolve().with_name('guard_cli.py')), run_name='__main__')
