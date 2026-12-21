@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 240" width="1200" height="240">
+  <!-- 标记：复用 24 网格，放大到 128，与字标整体居中（296–904，中心 600） -->
+  <svg x="296" y="56" width="128" height="128" viewBox="0 0 24 24">
+    <!-- 排队中的任务 1 -->
+    <rect x="0.5" y="9" width="6" height="6" rx="1" fill="#818b98"/>
+    <!-- 排队中的任务 2 -->
+    <rect x="7.5" y="9" width="6" height="6" rx="1" fill="#818b98"/>
+    <!-- 闸杆：资源门槛 -->
+    <rect x="14.5" y="3" width="2" height="18" rx="1" fill="#1f2328"/>
+    <!-- 已放行的任务 -->
+    <rect x="17.5" y="9" width="6" height="6" rx="1" fill="#1a7f37"/>
+  </svg>
+  <!-- 字标：textLength 锁定宽度，避免各机器等宽字体宽度不同导致溢出 -->
+  <text x="464" y="120" dominant-baseline="central"
+        font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace"
+        font-size="72" font-weight="600" textLength="440" lengthAdjust="spacingAndGlyphs"
+        fill="#1f2328">agent-<tspan fill="#1a7f37">guard</tspan></text>
+</svg>

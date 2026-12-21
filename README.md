@@ -1,37 +1,45 @@
 <div align="center">
 
-# agent-guard
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/banner-light.svg">
+    <img alt="agent-guard" src="assets/brand/banner-light.svg" width="600">
+  </picture>
+</h1>
 
-**Windows 本机资源保护** · 让多个 Agent 的重任务排队启动，给桌面留出余量。
+**Local resource protection for Windows** · Queue your Agents' heavy tasks and start them when the machine has room.
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-397A58)](LICENSE) ![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D4) ![Python: 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 
+English | [简体中文](README.zh-CN.md)
+
 </div>
 
-## 目录
+## Contents
 
-- **上手** · [它解决什么问题](#它解决什么问题) · [安装](#安装) · [快速开始](#快速开始) · [用法](#用法)
-- **调度与接入** · [规则](#规则) · [接入 Agent](#接入-agent) · [可选接入](#可选接入) · [状态与数据](#状态与数据)
-- **查阅** · [测试](#测试) · [已知边界](#已知边界) · [文档](#文档) · [许可](#许可)
+- **Getting started** · [What it solves](#what-it-solves) · [Install](#install) · [Quick start](#quick-start) · [Usage](#usage)
+- **Scheduling and integration** · [Rules](#rules) · [Agent integration](#agent-integration) · [Optional integrations](#optional-integrations) · [Status and data](#status-and-data)
+- **Reference** · [Tests](#tests) · [Known limits](#known-limits) · [Docs](#docs) · [License](#license)
 
-## 它解决什么问题
+## What it solves
 
-一个 Agent 正在完整编译，另一个又要打包、跑批量测试或启动开发服务。这些任务同时启动，可能让桌面也跟着卡顿。agent-guard 让它们共用一条本机队列，等电脑有余量再开始。**负载高时只暂缓新任务，不打断已经在跑的工作。**
+One Agent is running a full build while another wants to package, run a batch of tests or start a dev server. Started together, they can make the whole desktop stutter. agent-guard puts them in one local queue and starts each when the machine has room. **When load is high it only holds back new tasks; it never interrupts work that is already running.**
 
 ```mermaid
 flowchart TD
-    A[命令] --> B[排队] --> C[采样负载]
-    C -->|满足条件| D[放行] --> E[运行] --> F[释放名额]
-    C -->|暂不满足| G[暂缓] --> C
+    A[Command] --> B[Queue] --> C[Sample load]
+    C -->|Conditions met| D[Admit] --> E[Run] --> F[Release slot]
+    C -->|Not yet| G[Hold] --> C
 ```
 
-只管这台 Windows 电脑上接入队列的任务。不装服务、不监听端口、不改系统或用户的构建环境。
+It only governs tasks that join the queue on this Windows machine. It installs no service, listens on no port, and changes neither the system nor your build environment.
 
-**资源放行不等于用户授权**：它只决定“现在适不适合开始”，不替你批准任何操作。
+**Resource admission is not user authorization**: it only decides whether now is a good time to start; it does not approve any action for you.
 
-## 安装
+## Install
 
-需要 **Windows 10/11** 和 **Python 3.11 以上**（开发和测试所用版本）。运行只用标准库，安装命令需要本机 pip。
+Requires **Windows 10/11** and **Python 3.11 or newer** (the versions used for development and testing). Running it uses the standard library only; the install command needs the machine's pip.
 
 ```powershell
 git clone https://github.com/zxbdzh/agent-guard.git
@@ -39,140 +47,140 @@ cd agent-guard
 python install_cli.py
 ```
 
-- **默认位置**：[install_cli.py](install_cli.py) 用本机 pip 自带的启动器生成 `%USERPROFILE%\.local\bin\agent-guard.exe`，不改 `PATH`，也不覆盖已有的同名命令。
-- **指定目录**：改用 `python install_cli.py D:\tools\bin`。
-- **换 Python 或移动仓库**：生成的 exe 绑定安装时的 Python，并写入仓库的绝对路径。变更后要重新运行安装脚本。
+- **Default location**: [install_cli.py](install_cli.py) uses the launcher that ships with your pip to create `%USERPROFILE%\.local\bin\agent-guard.exe`. It does not change `PATH` and does not overwrite an existing command of the same name.
+- **Custom directory**: use `python install_cli.py D:\tools\bin` instead.
+- **Switching Python or moving the repo**: the generated exe is bound to the Python it was installed with and stores the repo's absolute path. Run the install script again after either changes.
 
-## 快速开始
+## Quick start
 
-**先核对阈值。** 这些阈值是按一台 32 核、内存较大的开发机定的。内存更小的机器请先改 [agent_guard.py](agent_guard.py) 顶部的常量。具体数值见[规则](#规则)。
+**Check the thresholds first.** They were tuned on a 32-core developer machine with a lot of memory. On a machine with less memory, change the constants at the top of [agent_guard.py](agent_guard.py) first. The values are in [Rules](#rules).
 
-**1. 查看队列和资源。** 在 PowerShell 中用安装脚本输出的路径调用。默认位置如下：
+**1. Look at the queue and the resources.** In PowerShell, call the path the install script printed. With the default location:
 
 ```powershell
 $guard = "$env:USERPROFILE\.local\bin\agent-guard.exe"
 & $guard status
 ```
 
-**2. 把已获准的命令交给队列。** 例如，在使用 Cargo 的 Rust 项目目录中，执行一次发布模式构建：
+**2. Hand an already-approved command to the queue.** For example, run a release build in a Rust project that uses Cargo:
 
 ```powershell
 & $guard run -- cargo build --release
 ```
 
-排队期间会自动复查负载。保留原申请，不要重复提交。可在另一个终端查看[状态与数据](#状态与数据)。
+Load is re-checked automatically while you wait. Keep the original request; do not submit it again. You can look at [Status and data](#status-and-data) from another terminal.
 
-## 用法
+## Usage
 
-下表假设安装目录已在 `PATH` 中。否则，在 PowerShell 中把 `agent-guard` 换成上面的 `& $guard`。
+The table assumes the install directory is on `PATH`. Otherwise, replace `agent-guard` in PowerShell with `& $guard` above.
 
-| 目的 | 命令 | 说明 |
+| Goal | Command | Notes |
 | --- | --- | --- |
-| 查状态 | `agent-guard status` | 查看队列和资源，输出 JSON |
-| 取面板数据 | `agent-guard status --panel` | 附带面板用的补充读数，不提供配对引用 |
-| 重任务 | `agent-guard run -- 程序 参数…` | 完整编译、打包、批量测试 |
-| 中量任务 | `agent-guard run --medium -- 程序 参数…` | 已核实的局部测试、增量编译 |
-| 常驻开发服务 | `agent-guard run --service -- 程序 参数…` | 只占启动名额，最长 15 秒 |
-| 指定项目 | `agent-guard run --project 绝对目录 [--medium\|--service] -- 程序 参数…` | 切到实际项目目录执行 |
-| 申请或答复并行 | `agent-guard pair ask\|allow\|deny 等待ref 运行ref` | 仅限本次指定的两项任务，见[接入 Agent](#接入-agent) |
+| Check status | `agent-guard status` | Shows the queue and resources as JSON |
+| Get panel data | `agent-guard status --panel` | Adds supplementary readings for a panel; no pairing references |
+| Heavy task | `agent-guard run -- program args…` | Full builds, packaging, batch tests |
+| Medium task | `agent-guard run --medium -- program args…` | Verified partial tests, incremental builds |
+| Long-running dev server | `agent-guard run --service -- program args…` | Holds a slot only for startup, 15 seconds at most |
+| Specific project | `agent-guard run --project absolute\dir [--medium\|--service] -- program args…` | Runs in the actual project directory |
+| Ask for or answer parallelism | `agent-guard pair ask\|allow\|deny waitingRef runningRef` | Only for the two tasks named this time; see [Agent integration](#agent-integration) |
 
-直接传可执行文件和独立参数，不传整段 Shell。项目内脚本带明确路径，如 `.\gradlew.bat`。
+Pass the executable and its arguments directly, not a whole shell line. Scripts inside a project need an explicit path, such as `.\gradlew.bat`.
 
-## 规则
+## Rules
 
-| 情况 | 条件 |
+| Situation | Condition |
 | --- | --- |
-| 暂缓新任务 | 近 15 秒 CPU 均值 ≥70%，或可用内存 <12 GiB，或最忙的一块物理盘近 15 秒忙碌均值 ≥95% |
-| 恢复 | CPU ≤60%、内存 ≥14 GiB；若触发过磁盘保护，还要最忙盘 ≤80%。连续 30 秒才恢复 |
-| 开第二个名额 | 近 15 秒 CPU ≤45%、最忙盘 ≤60%、可用内存 ≥18 GiB，连续 30 秒；只允许一重一中或两中，且必须是不同项目并得到当次同意 |
+| Hold new tasks | 15-second average CPU ≥ 70%, or available memory < 12 GiB, or the busiest physical disk averaging ≥ 95% busy over 15 seconds |
+| Recover | CPU ≤ 60% and memory ≥ 14 GiB; if disk protection was triggered, the busiest disk must also be ≤ 80%. Recovery needs 30 consecutive seconds |
+| Open a second slot | 15-second CPU ≤ 45%, busiest disk ≤ 60%, available memory ≥ 18 GiB for 30 consecutive seconds; only one heavy plus one medium, or two medium, in different projects and with approval for this run |
 
-- **保护范围**：只保护新启动的任务，不结束已有负载。系统暂停或采样中断不计入稳定时间。
-- **名额释放**：重任务和中量任务都占位到命令结束；只有常驻服务仅占启动窗口，最长 15 秒。
-- **队首让行**：排在最前面的重任务被另一项重任务或项目冲突挡住时，可让紧随其后的一项合格中量任务先跑一次。重任务保留原位，最多让行一次。
-- **放行前复核**：再次核对发起进程、工作目录、Git 分支和 HEAD、可执行文件。排队期间这些变了就拒绝执行，不自动重做。
-- **进程与工具限额**：受管进程树设置 Windows CPU 配额（40000 ÷ 逻辑处理器数，上限 100%）。直接调用 Go、Cargo、Gradle、CMake、Ninja 最多 4 路，Vitest、Jest 最多 2 个 Worker。通过脚本间接调用时，另行核对内部并行参数。
+- **What is protected**: only newly started tasks; existing load is never ended. System suspend or interrupted sampling does not count toward the stability time.
+- **When a slot is released**: heavy and medium tasks hold their slot until the command exits; only long-running services hold it for the startup window, 15 seconds at most.
+- **Head-of-queue yield**: when the first heavy task in the queue is blocked by another heavy task or a project conflict, the next eligible medium task may run once ahead of it. The heavy task keeps its place and yields at most once.
+- **Re-check before admitting**: the launching process, working directory, Git branch and HEAD, and executable are verified again. If any changed while queued, the task is refused and not retried automatically.
+- **Process and tool limits**: managed process trees get a Windows CPU rate limit (40000 ÷ logical processors, capped at 100%). Direct calls to Go, Cargo, Gradle, CMake and Ninja are limited to 4 ways; Vitest and Jest to 2 workers. When they are called indirectly through a script, check the script's own parallelism settings separately.
 
-## 接入 Agent
+## Agent integration
 
-### 命令检查
+### Command check
 
-[preflight.cjs](preflight.cjs) 识别可见的构建、测试、开发服务和裸虚拟机启动命令，提示改走受管入口，不改写参数，也不代替用户授权。
+[preflight.cjs](preflight.cjs) recognizes visible build, test, dev-server and bare virtual-machine start commands and suggests the managed entry instead. It does not rewrite arguments and does not stand in for user authorization.
 
-各客户端的 Hook 配置字段不同，按其文档把命令指向 `node <仓库>\preflight.cjs`。脚本从标准输入读取以下格式的 JSON，需要拦截时以退出码 `2` 结束并把原因写到标准错误。
+Hook configuration fields differ between clients; point the command to `node <repo>\preflight.cjs` as their docs describe. The script reads JSON in this shape from standard input and, when it needs to block, exits with code `2` and writes the reason to standard error.
 
 ```json
 {"tool_name":"Bash","tool_input":{"command":"…"}}
 ```
 
-**命令检查不是通用的 Shell 解析器**：脚本内部、别名、跨端派发、动态生成的命令不保证拦截。
+**The command check is not a general shell parser**: commands inside scripts, aliases, cross-client dispatch and dynamically generated commands are not guaranteed to be caught.
 
-### 客户端与技能
+### Clients and skills
 
-| 入口 | 接入方式 |
+| Entry | How to integrate |
 | --- | --- |
-| Pi 扩展 | 将 [agent-guard.ts](agent-guard.ts) 复制到 Pi 的扩展目录，并设置环境变量 `AGENT_GUARD_HOME` 为本仓库目录。 |
-| DSH 守卫 | 从仓库根目录加载 [dsh.mjs](dsh.mjs)。 |
-| Agent 技能 | [skill/SKILL.md](skill/SKILL.md) 说明 Agent 该怎么选入口、等待和申请并行。 |
+| Pi extension | Copy [agent-guard.ts](agent-guard.ts) into Pi's extension directory and set the environment variable `AGENT_GUARD_HOME` to this repo's directory. |
+| DSH guard | Load [dsh.mjs](dsh.mjs) from the repo root. |
+| Agent skill | [skill/SKILL.md](skill/SKILL.md) explains how an Agent should pick an entry point, wait, and ask for parallelism. |
 
-### 申请第二个名额
+### Asking for a second slot
 
-1. 在原 Agent 中查看 `agent-guard status`。仅当等待项有 `pairWith` 时，用它匹配运行项的 `ref`，核对双方项目和任务。项目不明、同仓库或有资源冲突时保持串行。
-2. 在原 Agent 中按等待项、运行项的顺序传入两个 `ref`，执行 `agent-guard pair ask 等待ref 运行ref`。成功后在原对话列出两项工作，询问用户是否同意本次并行。
-3. 只有用户当次明确同意才用 `pair allow`，拒绝用 `pair deny`。没回答就不并行，已获准的串行任务仍按原顺序执行。即使同意，也要满足[负载条件](#规则)。
+1. In the original Agent, run `agent-guard status`. Only when a waiting item has `pairWith`, match it with the running item's `ref` and check both projects and tasks. Stay serial when a project is unclear, when both are in the same repo, or when there is a resource conflict.
+2. In the original Agent, pass the two `ref`s in the order waiting item, running item and run `agent-guard pair ask waitingRef runningRef`. On success, list both tasks in the original conversation and ask the user whether to allow this parallel run.
+3. Use `pair allow` only when the user explicitly agrees for this run; use `pair deny` to refuse. No answer means no parallelism, and already-approved serial tasks still run in their original order. Even with approval, the [load conditions](#rules) must hold.
 
-## 可选接入
+## Optional integrations
 
-- **[Argus](https://github.com/Ray-lea/Argus)**：`status --panel` 的读数优先取 Argus 的只读通道；没装、通道忙或版本不符时自动改用 Windows。读数只用于展示，不参与放行判断。
-- **Herdr**：跨会话配对需要 Herdr 的 `hc` 提供终端身份（环境变量 `HC_TERMINAL_ID`）。没有 Herdr 时不会出现 `pairWith`，所有任务按原序单跑。
-- **agent-avd**：把 agent-avd 放在本仓库的同级目录，并设置 `AGENT_GUARD_AVD` 为设备名，`status --panel` 才会附带该模拟器的占屏和开机排队。未设置时不读取。
+- **[Argus](https://github.com/Ray-lea/Argus)**: `status --panel` prefers Argus's read-only channel for its readings; when Argus is not installed, the channel is busy or the version does not match, it falls back to Windows automatically. The readings are for display only and never take part in admission decisions.
+- **Herdr**: cross-session pairing needs Herdr's `hc` to provide the terminal identity (environment variable `HC_TERMINAL_ID`). Without Herdr there is no `pairWith`, and every task runs alone in its original order.
+- **agent-avd**: put agent-avd in a sibling directory of this repo and set `AGENT_GUARD_AVD` to the device name; only then does `status --panel` include that emulator's screen occupancy and boot queue. Nothing is read when it is not set.
 
-## 状态与数据
+## Status and data
 
-**面板界面不在本仓库。** `agent-guard status --panel` 输出 JSON，可以自建界面。
+**The panel UI is not in this repo.** `agent-guard status --panel` prints JSON, so you can build your own.
 
-### 如何读 `status`
+### How to read `status`
 
-| 字段 | 含义 |
+| Field | Meaning |
 | --- | --- |
-| `tasks` | 按先后列出受管任务。**空队列不代表机器没有负载。** |
-| `state` | `running` 表示占住名额，`queued` 表示排队。 |
-| `waitSeconds` / `runSeconds` | 入场前累计等待秒数 / 当前运行秒数。 |
-| `owner` | 终端或进程标签，**不是操作凭证**。 |
-| `availableGiB` | 当前可用物理内存，单位为 GiB。 |
-| `cpu15s` / `disk15s` | 近 15 秒的 CPU 均值 / 最忙物理盘的忙碌均值。没有有效采样时为空。 |
+| `tasks` | Managed tasks in order. **An empty queue does not mean the machine has no load.** |
+| `state` | `running` means holding a slot, `queued` means waiting. |
+| `waitSeconds` / `runSeconds` | Seconds waited before entry / seconds run so far. |
+| `owner` | Terminal or process label, **not a credential**. |
+| `availableGiB` | Available physical memory right now, in GiB. |
+| `cpu15s` / `disk15s` | 15-second average CPU / average busy time of the busiest physical disk. Empty when there is no valid sample. |
 
-### 队列存在哪里
+### Where the queue lives
 
-所有入口共用仓库目录下的 `state/guard.db`。里面只有队列、负载采样和项目摘要（Git 公共目录与远端地址的哈希），不保存命令、参数、路径、账号或对话。
+Every entry point shares `state/guard.db` under the repo directory. It holds only the queue, load samples and project digests (hashes of the Git common directory and remote URL); it stores no commands, arguments, paths, accounts or conversations.
 
-**队列库不可用时不放行；不要手工清库。**
+**Nothing is admitted while the queue database is unavailable; do not clear it by hand.**
 
-## 测试
+## Tests
 
 ```powershell
-python -m unittest test_guard test_admission   # 调度与双名额，用临时队列和模拟负载
-node test_hooks.mjs                            # 命令检查与 Pi、DSH 回调
+python -m unittest test_guard test_admission   # scheduling and two slots, with a temporary queue and simulated load
+node test_hooks.mjs                            # command check and the Pi and DSH callbacks
 ```
 
-已安装命令的端到端冒烟测试**需要空队列**：
+The end-to-end smoke test of the installed command **needs an empty queue**:
 
 ```powershell
 python -B check_cli.py agent-guard.exe
 ```
 
-## 已知边界
+## Known limits
 
-- **平台**：只支持 Windows。
-- **CPU 配额**：只作用于受管进程树；外部守护进程和远端执行器不保证受限。
-- **面板读数**：面板读数和放行判断不是同一个来源。面板可能显示此刻空闲，而放行看的是排队期间的采样。
-- **第二个名额**：依赖 Herdr 的终端身份核对，目前没有通用替代。
+- **Platform**: Windows only.
+- **CPU rate limit**: applies to managed process trees only; external daemons and remote executors are not guaranteed to be limited.
+- **Panel readings**: panel readings and admission decisions come from different sources. The panel may show idle right now while admission looks at the samples taken while the task was queued.
+- **Second slot**: depends on Herdr's terminal identity check; there is no general alternative yet.
 
-## 文档
+## Docs
 
-- [术语表](GLOSSARY.md)
+- [Glossary](GLOSSARY.md)
 
-## 许可
+## License
 
 Copyright (C) 2026 zxbdzh
 
-本项目按 [GNU General Public License v3.0](LICENSE) 发布，不提供任何担保。
+Released under the [GNU General Public License v3.0](LICENSE), with no warranty of any kind.
