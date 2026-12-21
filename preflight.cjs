@@ -1,7 +1,7 @@
 "use strict";
 
 // 只识别可见的命令入口，不执行脚本文本、不写日志、不替用户批准操作。
-const ordinary = "本机重任务请先读 agent-guard，核实授权后使用 agent-guard run -- 程序 参数；局部测试用 run --medium --，常驻开发服务用 run --service --。";
+const ordinary = "请先读 agent-guard 并核实授权。局部测试、类型检查或增量编译先用 agent-guard classify --medium -- 程序 参数 核对，按中量用 run --medium --；完整构建或未知范围用 agent-guard run --，常驻服务用 run --service --。";
 const vm = "虚拟机请通过受管入口申请；不要直接启动模拟器或 VBoxManage。";
 const exe = s => (s || "").split(/[\\/]/).pop().toLowerCase().replace(/\.(exe|cmd|bat|com|ps1|sh)$/, "");
 
@@ -28,6 +28,7 @@ function classify(words, depth) {
   if (bin === 'go' && has(/^(build|test|install|generate|vet)$/)) return ordinary;
   if (bin === 'cargo' && has(/^(build|b|test|t|run|r|check|c|bench|clippy|install|doc|nextest|tauri)$/)) return ordinary;
   if (bin === 'cmake' && has(/^(--build|--install|--workflow)$/)) return ordinary;
+  if (bin === 'java' && /^(?:-cp|-classpath|--class-path)$/.test(args[0]) && args[2] === 'org.gradle.launcher.gradlemain') return ordinary;
   if (/^(gradle|gradlew|mvn|mvnw)$/.test(bin) && has(/^(?!help$|tasks$|properties$|projects$|dependencies$|--|-)./)) return ordinary;
   if (/^(ninja|make|gmake|msbuild|ctest|pytest|vitest|jest|vue-tsc|tsc|webpack|vite|electron-builder|rollup|rspack|turbo|nx)$/.test(bin)) return ordinary;
   if (/^(dotnet|flutter|dart|xcodebuild|swift|docker|podman|bazel|wails|tauri|next|nuxt|ng)$/.test(bin) && has(/^(build|test|publish|pack|run|dev|watch|serve|archive|buildx)$/)) return ordinary;

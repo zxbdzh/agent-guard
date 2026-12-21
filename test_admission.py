@@ -1,10 +1,11 @@
 """双名额的隔离回放；只用临时队列和模拟采样，不启动真实项目。"""
 import io
+import json
 import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -238,6 +239,57 @@ class Admission(unittest.TestCase):
         with self.assertRaises(ValueError):
             cli.workload(['npm','run','build'], False, True)
         self.assertIsNone(cli.project_keys(['go','-C','another','test']))
+
+    def test_gradle_main_scoped_tests_keep_worker_limit(self):
+        java = ['java.exe', '-classpath', 'gradle-gradle-cli-main-8.11.1.jar', 'org.gradle.launcher.GradleMain']
+        args = ['--offline','--no-daemon','--max-workers=8','-p','app',':app:testDebugUnitTest',
+                '--tests','example.First','--tests','example.Second.method']
+        for prefix in (java, ['gradlew.bat']):
+            command = prefix + args
+            self.assertEqual(cli.workload(command, False, False), 'medium')
+            self.assertEqual(cli.activity(command, 'medium'), 'test')
+            self.assertIsNone(cli.project_keys(command))
+            kind, planned, _ = cli.plan(command, {})
+            self.assertEqual((kind, planned), ('gradle', prefix + args[:2] + ['--max-workers=4'] + args[3:]))
+            for extra in (['clean'], ['assembleDebug'], ['--tests'], ['--tests','*']):
+                self.assertEqual(cli.workload(command + extra, True, False), 'heavy')
+        for command in (java + args[:6], java[:3] + ['other.Main'] + args, ['java','-jar','tests.jar'] + args):
+            self.assertEqual(cli.workload(command, True, False), 'heavy')
+
+    def test_preflight_matches_real_scope_without_submitting(self):
+        cases = [
+            ('dotnet test Core.Tests.csproj --no-restore --filter FullyQualifiedName~Smoke -m:1 --verbosity quiet', 'medium','test'),
+            ('dotnet test Core.fsproj --filter=Name=One', 'medium','test'),
+            ('cargo test --locked -p example --lib parse', 'medium','test'),
+            ('cargo test --locked -- -p fake', 'heavy','test'),
+            ('cargo test --locked', 'heavy','test'),
+            ('cargo test --workspace -p core', 'heavy','test'),
+            ('go test .', 'medium','test'),
+            ('dotnet test All.sln --filter Name=One', 'heavy','test'),
+            ('dotnet test Core.csproj --filter Name!=One', 'heavy','test'),
+            ('dotnet test Core.csproj', 'heavy','test'),
+            ('npx tsc --noEmit', 'medium','check'),
+            ('npx tsc --noEmit false', 'heavy','build'),
+            ('pnpm exec vue-tsc --noEmit -p tsconfig.json', 'medium','check'),
+            ('npm exec -- tsc -b --noEmit', 'heavy','build'),
+            ('node --test --test-concurrency=1 test/resources.test.mjs', 'medium','test'),
+            ('python -B -X utf8 -m pytest -q test_guard.py::test_memory', 'medium','test'),
+            ('python -B -X utf8 -m unittest -v test_guard', 'medium','test'),
+            ('pytest -q', 'heavy','test'), ('vitest run', 'heavy','test'),
+            ('python -B -X utf8 verify.py tests', 'heavy','command'),
+            ('pwsh -File verify.ps1', 'heavy','command'),
+        ]
+        with patch('guard_cli.run') as run, patch('guard_cli.Ticket') as ticket:
+            for command, category, activity in cases:
+                out = io.StringIO()
+                with self.subTest(command=command), redirect_stdout(out):
+                    args = command.split()
+                    self.assertEqual(cli.main(['classify','--medium','--',*args]), 0)
+                    self.assertEqual(json.loads(out.getvalue()), dict(category=category, activity=activity))
+                    if category == 'medium':
+                        self.assertEqual(cli.workload(args, False, False), 'medium')
+            run.assert_not_called()
+            ticket.assert_not_called()
 
     def test_two_medium_and_stale_partner(self):
         a, b, c = self.start('medium:go'), self.ticket('B'), self.ticket('C')

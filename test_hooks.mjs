@@ -7,6 +7,7 @@ import pi from './agent-guard.ts';
 
 const block = [
   'go test ./pkg/...', 'cargo build -j20', 'cd dir && npm run build:prod',
+  'java -classpath gradle-gradle-cli-main-8.11.1.jar org.gradle.launcher.GradleMain :app:testDebugUnitTest --tests example.One',
   'rtk go build ./cmd/app', 'agent-guard status; pnpm test', 'pnpm exec vitest run a.test.ts',
   'hc run --bg --name app -- npm run dev', 'cmd /c "gradlew.bat assembleDebug"',
   'pwsh -NoProfile -Command "dotnet publish"', 'bash -lc "cargo check"',
@@ -20,6 +21,7 @@ const pass = [
   'git status', 'rg "pnpm run build" file', 'agent-guard status', 'go version',
   'cargo --version', 'npm ls vite', 'npm run', 'ninja --version', 'cmake -S . -B build',
   'agent-guard run -- go test .', 'hc run --bg -- agent-guard run --medium -- npm run dev',
+  'agent-guard classify --medium -- dotnet test Core.csproj --filter Name=Smoke', 'agent-guard classify -- npx tsc --noEmit',
   'hc run --bg -- agent-guard run --service -- npm run dev', 'agent-guard pair ask first second',
   'git commit -m "feat: tests; npm run build"', 'echo "go test ."', 'python -c "print(1)"',
   'VBoxManage list runningvms', 'agent-avd status', '# go build ./cmd', 'go env GOROOT',

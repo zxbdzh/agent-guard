@@ -1,4 +1,5 @@
 """agent-guard status [--panel] | run [--project DIR] [--medium|--service] -- PROGRAM ARG...
+agent-guard classify [--medium|--service] -- PROGRAM ARG...
 agent-guard pair ask|allow|deny WAITING_REF RUNNING_REF"""
 import hashlib
 import ctypes as c
@@ -62,6 +63,14 @@ def bounded_args(args, flags, maximum, default=None):
         args[1:1] = default
 
 
+def gradle_main(argv):
+    # Windows 上有项目直接用 Java 运行 Gradle。只认官方主类和单个启动包，不猜任意 Java 脚本。
+    return (len(argv) >= 4 and Path(argv[0]).stem.lower() == 'java'
+            and argv[1] in ('-cp', '-classpath', '--class-path') and ';' not in argv[2]
+            and re.fullmatch(r'gradle-(?:gradle-cli-main|cli-main|launcher)-[\d.]+\.jar', Path(argv[2]).name)
+            and argv[3] == 'org.gradle.launcher.GradleMain')
+
+
 def plan(argv, environ):
     if not argv or not argv[0]:
         raise ValueError('缺少可执行程序')
@@ -72,6 +81,9 @@ def plan(argv, environ):
     for name in ('GOMAXPROCS', 'CARGO_BUILD_JOBS', 'CMAKE_BUILD_PARALLEL_LEVEL', 'RAYON_NUM_THREADS'):
         env[name] = bound(env.get(name), 4)
     tool = Path(args[0]).stem.lower()
+    if gradle_main(args):
+        kind, inner, env = plan(['gradle', *args[4:]], environ)
+        return kind, args[:4] + inner[1:], env
     # 只认明确指名测试器的调用；不能给未知的 package.json 脚本乱加选项。
     if tool in ('pnpm', 'yarn', 'npx', 'npm'):
         offset = 3 if args[1:3] == ['exec', '--'] else 2 if args[1:2] == ['exec'] else 1
@@ -251,7 +263,7 @@ def workload(argv, medium, service):
     package = tool in ('npm','yarn','pnpm','bun')
     if tool in ('pnpm','npm','yarn','npx'):
         inner = args[2:] if args[:2] == ['exec','--'] else args[1:] if start == 'exec' else args
-        if inner and inner[0] in ('vitest', 'jest', 'vite') and (tool != 'npm' or start == 'exec'):
+        if inner and inner[0] in ('vitest', 'jest', 'vite', 'tsc', 'vue-tsc') and (tool != 'npm' or start == 'exec'):
             return workload(inner, medium, service)
     server = ((package and start in ('dev','serve','watch','preview','start'))
               or (tool in ('next','nuxt') and start in ('dev','start','preview'))
@@ -262,26 +274,80 @@ def workload(argv, medium, service):
             raise ValueError('未识别出常驻服务入口，按普通任务执行')
         return 'service'
     # 只认测试器自己的目标；其他脚本可能仅把测试文件当作输入。
-    runner = args[1:] if tool in ('python','python3','py') and start == '-b' else args
+    if gradle_main(argv):
+        tool, args = 'gradle', args[3:]
+        if '--tests' not in args:
+            return 'heavy'
+    if tool in ('gradle', 'gradlew') and '--tests' in args:
+        # 只允许一次单元测试任务和明确的类或方法，不能夹带其他构建目标。
+        task = has_filter = False
+        options = iter(args)
+        for arg in options:
+            if arg in ('--offline', '--no-daemon', '--stacktrace') or re.fullmatch(r'--max-workers=\d+', arg):
+                continue
+            if arg in ('-p', '--project-dir', '--max-workers'):
+                value = next(options, '')
+                if not value or value.startswith('-') or (arg == '--max-workers' and not value.isdecimal()):
+                    return 'heavy'
+            elif not task and re.fullmatch(r':?(?:[\w.-]+:)*test(?:\w*unittest)?', arg):
+                task = True
+            elif task and arg == '--tests' and re.fullmatch(r'[\w$]+(?:\.[\w$]+)*', next(options, '')):
+                has_filter = True
+            else:
+                return 'heavy'
+        return 'medium' if has_filter else 'heavy'
+    if tool in ('tsc', 'vue-tsc'):
+        # 只读类型检查与构建项目引用不同；-b 即使带 --noEmit 也可能遍历整个工作区。
+        if any(a in ('-b', '--build', '--watch', '-w', '--noemit=false') or a.startswith('@') for a in args):
+            return 'heavy'
+        if args.count('--noemit') == 1 and args[args.index('--noemit')+1:][:1] != ['false']:
+            return 'medium'
+    if tool == 'dotnet' and start == 'test':
+        # 必须同时锁定一个测试项目和正向筛选条件，不能只凭 --medium 给整个解决方案降级。
+        projects = [a for a in args if a.endswith(('.csproj', '.fsproj', '.vbproj', '.sln', '.slnx'))]
+        filters = [a.split('=', 1)[1] if a.startswith('--filter=') else args[i+1] if i+1 < len(args) else ''
+                   for i, a in enumerate(args) if a == '--filter' or a.startswith('--filter=')]
+        if (len(projects) == 1 and projects[0].endswith('proj') and len(filters) == 1
+                and re.fullmatch(r'(?:(?:fullyqualifiedname|name|classname|displayname)[~=])?[\w.:-]+', filters[0])
+                and '--' not in args and not any(a.startswith('@') for a in args)):
+            return 'medium'
+        return 'heavy'
+    runner = args
+    if tool in ('python','python3','py'):
+        while runner and runner[0] in ('-b','-u','-x','-xutf8'):
+            if runner[0] == '-x' and runner[1:2] != ['utf8']:
+                break
+            runner = runner[2:] if runner[0] == '-x' else runner[1:]
     if tool in ('python','python3','py') and runner[:2] == ['-m','unittest']:
-        targets = runner[2:]
+        targets = [a for a in runner[2:] if a not in ('-q','-v','--verbose','--quiet','-f','--failfast')]
         scoped = targets and all(re.fullmatch(r'(?:\w+\.)*test_\w+(?:\.\w+)*', t) for t in targets)
         return 'medium' if scoped and (medium or len(targets) == 1) else 'heavy'
     if tool == 'node' and start == '--test':
-        targets = args[1:]
+        targets = [a for a in args[1:] if not a.startswith(('--test-name-pattern=', '--test-reporter=', '--test-concurrency='))]
         scoped = targets and all(not t.startswith('-') and t.endswith(('.js','.mjs','.cjs','.ts')) for t in targets)
         return 'medium' if scoped and (medium or len(targets) == 1) else 'heavy'
-    single_test = ((tool == 'go' and len(args) == 2 and start == 'test' and args[1].startswith('./'))
-                   or (tool == 'cargo' and len(args) == 3 and args[:2] == ['test','--test'])
-                   or (tool in ('pytest','jest','vitest') and len(args) in (1,2)
-                       and (len(args) == 1 or start == 'run') and not args[-1].startswith('-')
-                       and args[-1].endswith(('.py','.ts','.tsx','.js','.jsx','.mjs')))
-                   or (tool in ('python','python3','py') and len(runner) == 3 and runner[:2] == ['-m','pytest']
-                       and not runner[2].startswith('-') and runner[2].endswith('.py')))
+    if tool in ('python','python3','py') and runner[:2] == ['-m','pytest']:
+        return workload(['pytest', *runner[2:]], medium, service)
+    if tool in ('pytest','jest','vitest'):
+        targets = [a for a in args if a not in ('-q','-v','-x','--quiet','--verbose','--runinband','--run')]
+        if tool == 'vitest' and targets[:1] == ['run']:
+            targets = targets[1:]
+        suffix = ('.py',) if tool == 'pytest' else ('.ts','.tsx','.js','.jsx','.mjs','.cjs')
+        if (targets and (medium or len(targets) == 1) and all(not a.startswith('-')
+                and a.split('::', 1)[0].endswith(suffix) for a in targets)):
+            return 'medium'
+        return 'heavy'
+    # 只看测试器自己的参数，分隔符后给测试程序的 -p 不代表选中了 Cargo 包。
+    scope = args[:args.index('--')] if '--' in args else args
+    go_package = tool == 'go' and start in ('test', 'vet') and any(a == '.' or a.startswith('./') for a in scope)
+    cargo_targets = [a for i,a in enumerate(scope) if (a.startswith('--package=') or
+                     (i and scope[i-1] in ('-p','--package','--test') and not a.startswith('-')))]
+    cargo_scoped = tool == 'cargo' and start in ('test','check','clippy') and bool(cargo_targets)
+    single_test = (go_package and len(scope) == 2) or (cargo_scoped and len(cargo_targets) == 1)
     # 未知脚本仅凭 --medium 不能获得并发资格；明确的局部子命令才接受范围补充。
-    limited = ((tool in ('go', 'cargo') and start in ('test','check','vet','clippy') and len(args) > 1)
+    limited = (go_package or cargo_scoped
                or (tool in ('gradle', 'gradlew') and any(re.search(r'(^|:)(test|check|compile|lint)', a) for a in args))
-               or (tool in ('ninja', 'tsc', 'vue-tsc', 'vitest', 'jest', 'pytest') and bool(args))
+               or (tool == 'ninja' and bool(args))
                or (tool in ('node','python','python3','py') and len(runner) == 1
                    and re.fullmatch(r'(?:test_[\w.-]+|[\w.-]+[._]test)\.(?:py|[cm]?js|ts)', Path(runner[0]).name))
                or (package and start in ('test','typecheck','type-check','lint')))
@@ -292,8 +358,13 @@ def activity(argv, group):
     if group == 'service':
         return 'service'
     words = [Path(argv[0]).stem.lower(), *(a.lower() for a in argv[1:])]
+    if group == 'medium' and any(a in ('tsc','vue-tsc','typecheck','type-check') for a in words) and '--noemit' in words:
+        return 'check'
     if any(re.fullmatch(r'(?:.*:)?(?:package\w*|assemble\w*|bundle\w*|dist|pack|electron-builder|pyinstaller)', a) for a in words):
         return 'package'
+    if words[0] in ('python','python3','py','node') and group == 'heavy' and not any(
+            a in ('--test','-m') for a in words):
+        return 'command'
     if any(a in ('test', 'vitest', 'jest', 'pytest', 'unittest', '--test') or a.startswith('test:')
            or a.rsplit(':', 1)[-1].startswith('test') for a in words):
         return 'test'
@@ -310,7 +381,7 @@ def project_keys(argv):
     if top is None:
         return None
     if any(x in ('-C','-f','-S','--cwd','--dir','--project-dir','--manifest-path','--prefix','--chdir')
-           or (x == '-p' and Path(argv[0]).stem.lower() in ('gradle','gradlew','pnpm'))
+           or (x == '-p' and (Path(argv[0]).stem.lower() in ('gradle','gradlew','pnpm') or gradle_main(argv)))
            or x.startswith(('-C','--cwd=', '--dir=', '--project-dir=', '--prefix=', '--manifest-path=', '--chdir='))
            for x in argv[1:]):
         return None
@@ -356,6 +427,9 @@ def workspace():
 
 def run(argv, medium=False, service=False):
     group = workload(argv, medium, service)
+    if medium and group == 'heavy':
+        print('[agent-guard] 范围较大或无法确认，按大任务排队；局部检查请直接指定测试器和目标。',
+              file=sys.stderr, flush=True)
     medium = group != 'heavy'
     kind, args, env = plan(argv, os.environ)
     args[0] = resolve(args[0])
@@ -404,6 +478,15 @@ def run(argv, medium=False, service=False):
 
 
 def main(args):
+    # 与实际入队共用判定，不解析可执行路径、不运行命令，也不把参数写入队列。
+    if args[:1] == ['classify']:
+        flags = args[1:2]
+        rest = args[2:] if flags in (['--medium'], ['--service']) else args[1:]
+        if rest[:1] != ['--']:
+            raise ValueError('请用 -- 分隔程序和参数')
+        group = workload(rest[1:], flags == ['--medium'], flags == ['--service'])
+        print(json.dumps(dict(category=group, activity=activity(rest[1:], group))))
+        return 0
     if args in (['status'], ['status', '--panel']):
         print(json.dumps(status(panel=len(args) > 1), ensure_ascii=False))
         return 0
