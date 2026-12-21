@@ -139,10 +139,20 @@ def validate(args):
 
 def wait_for_turn(ticket, parent):
     announced = reminded = False
+    lock_retries = 0
     while True:
         if parent is not None and identity(parent[0]) != parent:
             raise ValueError('发起任务的进程已退出，取消排队')
-        why = ticket.poll()
+        try:
+            why = ticket.poll()
+        except sqlite3.OperationalError as exc:
+            # 只重试尚未放行的原申请；持续占锁或其他数据库错误仍停止，绝不重放工作命令。
+            if getattr(exc, 'sqlite_errorcode', None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or lock_retries >= 2:
+                raise
+            lock_retries += 1
+            time.sleep(2)
+            continue
+        lock_retries = 0
         if not why:
             return
         if not announced:

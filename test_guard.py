@@ -219,6 +219,23 @@ class GuardTests(unittest.TestCase):
             s['queue'][0]['owners'][0][1] -= 1
         self.assertFalse(g.status(self.db)['tasks'])
 
+    def test_wait_retries_only_transient_queue_lock(self):
+        ticket = g.Ticket('go', path=self.db)
+        # 让第二个连接真的遇到写锁，避免把其他 OperationalError 当成排队冲突。
+        with g.transaction(self.db), self.assertRaises(cli.sqlite3.OperationalError) as busy:
+            with g.transaction(self.db):
+                self.fail('不应取得第二把写锁')
+        with patch('guard_cli.time.sleep') as pause, patch.object(ticket, 'poll') as poll:
+            poll.side_effect = [busy.exception, '']
+            cli.wait_for_turn(ticket, None)
+            pause.assert_called_once_with(2)
+            for error, attempts in ((busy.exception, 3), (cli.sqlite3.OperationalError('other'), 1)):
+                poll.reset_mock()
+                poll.side_effect = error
+                with self.assertRaises(cli.sqlite3.OperationalError):
+                    cli.wait_for_turn(ticket, None)
+                self.assertEqual(poll.call_count, attempts)
+
     def test_wait_retains_ticket_and_notifies_once(self):
         buf = io.StringIO()
         ticket = g.Ticket('go', path=self.db)
