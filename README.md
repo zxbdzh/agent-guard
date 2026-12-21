@@ -88,7 +88,6 @@ python -B check_cli.py agent-guard.exe         # 已安装命令的端到端冒�
 
 ## 文档
 
-- [按电脑负载开放第二个任务名额](docs/superpowers/specs/2026-12-20-adaptive-admission-design.md)
 - [术语表](GLOSSARY.md)
 
 ## 许可
