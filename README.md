@@ -78,6 +78,7 @@ The table assumes the install directory is on `PATH`. Otherwise, replace `agent-
 | --- | --- | --- |
 | Check status | `agent-guard status` | Shows the queue and resources as JSON |
 | Get panel data | `agent-guard status --panel` | Adds supplementary readings for a panel; no pairing references |
+| Preview a task | `agent-guard classify [--medium\|--service] -- program args…` | Returns `category` and `activity` without starting or queuing the command |
 | Heavy task | `agent-guard run -- program args…` | Full builds, packaging, batch tests |
 | Medium task | `agent-guard run --medium -- program args…` | Verified partial tests, incremental builds |
 | Long-running dev server | `agent-guard run --service -- program args…` | Holds a slot only for startup, 15 seconds at most |
@@ -86,18 +87,22 @@ The table assumes the install directory is on `PATH`. Otherwise, replace `agent-
 
 Pass the executable and its arguments directly, not a whole shell line. Scripts inside a project need an explicit path, such as `.\gradlew.bat`.
 
+For example, `agent-guard classify --medium -- npx tsc --noEmit` returns `medium` / `check`. A .NET test with one project and a positive filter, or a Gradle unit test with named classes, can also qualify. A solution-wide test, a project-reference build (`tsc -b`) or an unknown script stays heavy even with `--medium`. A preview does not reserve a slot or approve parallel execution.
+
 ## Rules
 
 | Situation | Condition |
 | --- | --- |
 | Hold new tasks | 15-second average CPU ≥ 70%, or available memory < 12 GiB, or the busiest physical disk averaging ≥ 95% busy over 15 seconds |
 | Recover | CPU ≤ 60% and memory ≥ 14 GiB; if disk protection was triggered, the busiest disk must also be ≤ 80%. Recovery needs 30 consecutive seconds |
+| Alternative for the first slot | If no task is running and the queue head has waited at least 5 minutes, its last 40 seconds must include 30 seconds at CPU ≤ 60%, including the last 10 uninterrupted. Throughout: CPU < 70%, free memory ≥ 14 GiB, busiest disk ≤ 80%, no missing samples. This never opens a second slot. |
 | Open a second slot | 15-second CPU ≤ 45%, busiest disk ≤ 60%, available memory ≥ 18 GiB for 30 consecutive seconds; only one heavy plus one medium, or two medium, in different projects and with approval for this run |
 
 - **What is protected**: only newly started tasks; existing load is never ended. System suspend or interrupted sampling does not count toward the stability time.
 - **When a slot is released**: heavy and medium tasks hold their slot until the command exits; only long-running services hold it for the startup window, 15 seconds at most.
 - **Head-of-queue yield**: when the first heavy task in the queue is blocked by another heavy task or a project conflict, the next eligible medium task may run once ahead of it. The heavy task keeps its place and yields at most once.
 - **Re-check before admitting**: the launching process, working directory, Git branch and HEAD, and executable are verified again. If any changed while queued, the task is refused and not retried automatically.
+- **Queue contention**: before admission, the CLI retries the same request on a busy or locked database up to twice in a row, 2 seconds apart. It never replays a launched command.
 - **Process and tool limits**: managed process trees get a Windows CPU rate limit (40000 ÷ logical processors, capped at 100%). Direct calls to Go, Cargo, Gradle, CMake and Ninja are limited to 4 ways; Vitest and Jest to 2 workers. When they are called indirectly through a script, check the script's own parallelism settings separately.
 
 ## Agent integration
@@ -145,6 +150,8 @@ Hook configuration fields differ between clients; point the command to `node <re
 | `tasks` | Managed tasks in order. **An empty queue does not mean the machine has no load.** |
 | `state` | `running` means holding a slot, `queued` means waiting. |
 | `waitSeconds` / `runSeconds` | Seconds waited before entry / seconds run so far. |
+| `aheadSeconds` / `resourceSeconds` | Time waiting behind other tasks / time waiting at the front for resources. Older requests may omit these fields. |
+| `recovery` / `lastBreak` | When held, the queue head can report its recovery window, total qualifying seconds, consecutive seconds at the end, and the last interruption. |
 | `owner` | Terminal or process label, **not a credential**. |
 | `availableGiB` | Available physical memory right now, in GiB. |
 | `cpu15s` / `disk15s` | 15-second average CPU / average busy time of the busiest physical disk. Empty when there is no valid sample. |

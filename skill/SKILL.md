@@ -1,6 +1,6 @@
 ---
 name: agent-guard
-description: 本机 Windows 资源保护。启动构建、打包、批量测试或开发服务，处理重任务被拦截、排队和断线时使用。
+description: Windows 本机资源保护。构建、增量编译、类型检查、局部或批量测试、打包和开发服务前，判断任务类别、排队和断线恢复时使用。
 ---
 
 # 本机资源保护
@@ -9,7 +9,9 @@ description: 本机 Windows 资源保护。启动构建、打包、批量测试�
 
 ## 选择入口
 
-- 读写代码、Git、查询、短小单项断言直接做。完整编译、打包、批量或高负载测试用 `agent-guard run -- 程序 参数…`；核实过的增量编译、局部测试用 `agent-guard run --medium -- 程序 参数…`。两类都占位到命令结束；自动认出局部测试会降为中量，未知范围、完整打包按重任务，保留更严的判定。
+- 读写代码、Git、查询、短小单项断言直接做。按实际目标判断范围，不因命令含 test 或 build 就认定为重任务。
+- 局部测试、单项目类型检查、已核实的增量编译或范围不明的脚本，入队前用 `agent-guard classify --medium -- 程序 参数…` 预查，不执行、不入队。返回 `medium` 才用 `run --medium --`。返回 `heavy` 先核对能否按项目约定提供明确的测试类、文件或包，不能证明范围就按重任务排队。
+- 完整编译、打包、全量或高负载测试用 `agent-guard run -- 程序 参数…`。重任务和中量任务都占位到命令结束。预查不代替授权；不要拆单或换壳规避分类。
 - 按项目规定的目录、入口和参数，只包最外层实际工作命令。常驻开发服务用 `agent-guard run --service -- 程序 参数…`，最多占启动名额 15 秒；先确认没有同名服务在跑，能复用就复用。不要把编译标成服务。项目脚本自行派发时，在实际子命令接入，不能只包派发器。
 - 虚拟机不要直接启动模拟器或 VBoxManage；用你已接入的受管入口申请。本仓库不提供安卓或虚拟机调度。
 
@@ -27,6 +29,8 @@ description: 本机 Windows 资源保护。启动构建、打包、批量测试�
 ```text
 agent-guard run -- cargo build --release
 agent-guard run -- .\gradlew.bat assembleDebug
+agent-guard classify --medium -- dotnet test Core.Tests.csproj --filter FullyQualifiedName~Smoke
+agent-guard classify --medium -- npx tsc --noEmit
 agent-guard run --medium -- go test ./internal/example
 agent-guard run --medium -- .\node_modules\.bin\vitest.cmd run src/example.test.ts
 ```
@@ -38,5 +42,6 @@ Go、Cargo、Gradle、CMake、Ninja 直接调用按最多 4 路，Vitest、Jest 
 - 命令被 Hook 拦截时，按提示包装实际工作命令，不换壳重试。只有同一受管进程树内的嵌套命令能复用名额；中量任务里需要重构建时，改由外层申请重任务。
 - 断线后先核对原终端、`agent-guard status` 和实际执行结果；`detached` 表示执行进程仍在，不能重发。虚拟机请求超时先重连并重新列出状态，不自动重试启动。
 - 长任务或预计排队时放到后台子终端运行，保留原终端。按原工作目录核实状态与最终退出码。`agent-guard status` 查看任务类别、归属、等待秒数和资源；没有近期采样时 CPU 为空，不是 0%。
+- 有 `aheadSeconds`、`resourceSeconds` 时分开报告等前项和等资源的时间；没有就只报总等待时间。队首的 `recovery` 和 `lastBreak` 可解释哪段恢复被打断。
 - 满 5 分钟向用户说明一次等待原因，保留原位置，先做独立的轻量工作。不重复申请。队列自动复查资源，原进程继续执行；等待中持续核实范围和授权，失效立即撤销自己的等待，不依赖自动化判定授权。
 - 缺少 CLI 时核对安装脚本输出的路径（默认 `%USERPROFILE%\.local\bin\agent-guard.exe`）。调度异常先查原终端和队列，报告阻塞，不改用裸命令、不强杀其他会话。成功以实际命令退出码与产物为准。
