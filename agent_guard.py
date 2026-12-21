@@ -11,6 +11,7 @@ from contextlib import closing, contextmanager
 
 DB = Path(__file__).resolve().with_name('state') / 'guard.db'
 WINDOW, RECOVERY, NOTICE = 15, 30, 300
+FLEX_WINDOW, FLEX_TAIL = 40, 10
 LOW, HIGH = 12, 14  # GiB，留给桌面和已有工作负载
 BUSY, COOL = 70, 60
 PAIR_CPU, PAIR_DISK, PAIR_FREE = 45, 60, 18
@@ -85,9 +86,57 @@ def sample():
     return [now, idle.value, kernel.value + user.value, free, wall]
 
 
+def head_waiter(state):
+    queue = state.get('queue')
+    if queue and not queue[0]['running'] and 'frontAt' in queue[0]:
+        return queue[0]
+
+
+def recovery_sample(head, now, cpu, free, disk):
+    # 只给没有运行项时的队首记时，不向下一项或第二名额传递恢复资格。
+    points = head.setdefault('recoveryPoints', [])
+    if points and not 0 < now - points[-1][0] <= 6:
+        points.clear()
+        head['lastBreak'] = '采样中断'
+    if free < HIGH or cpu is None or disk is None or disk > DISK_COOL or cpu >= BUSY:
+        if points:
+            head['lastBreak'] = (f'内存剩 {free:.1f} GB' if free < HIGH else
+                                 '读数不全' if cpu is None or disk is None else
+                                 f'磁盘 {disk:.1f}%' if disk > DISK_COOL else f'CPU {cpu:.1f}%')
+        points.clear()
+        return
+    if points and points[-1][1] and cpu > COOL:
+        head['lastBreak'] = f'CPU {cpu:.1f}%'
+    points.append([now, cpu <= COOL])
+    while len(points) > 1 and points[1][0] <= now - FLEX_WINDOW:
+        points.pop(0)
+
+
+def recovery_progress(item, end):
+    points = item.get('recoveryPoints')
+    if not points or points[-1][0] != end:
+        return None
+    # 按相邻采样的真实时间差计时，不能按轮询次数累加；最后一段必须仍在恢复线内。
+    start = max(points[0][0], end - FLEX_WINDOW)
+    good = tail = 0
+    for (t, ok), (until, _) in zip(points, points[1:]):
+        if ok:
+            seconds = until - max(t, start)
+            good += seconds
+            tail += seconds
+        else:
+            tail = 0
+    if not points[-1][1]:
+        tail = 0
+    eligible = end - item['since'] >= NOTICE
+    return dict(windowSeconds=int(end-start), goodSeconds=int(good), tailSeconds=int(tail),
+                eligible=eligible, ready=eligible and end-start >= FLEX_WINDOW and good >= RECOVERY and tail >= FLEX_TAIL)
+
+
 def observe(state, point):
     now, idle, total, free = point[:4]
     history = state.setdefault('samples', [])
+    head = head_waiter(state)
     if history:
         delta = now - history[-1][0]
         if delta < 0:
@@ -109,6 +158,10 @@ def observe(state, point):
         # 多个会话同时轮询可复用 CPU 采样，但内存刚跌破保护线时不能沿用放行结果。
         if len(point) < 5 or len(history[-1]) < 5 or point[4].keys() != history[-1][4].keys():
             state.pop('pairSince', None)
+        if head and head.get('recoveryPoints') and (free < HIGH or len(point) < 5 or not point[4]
+                or len(history[-1]) < 5 or point[4].keys() != history[-1][4].keys()):
+            head.pop('recoveryPoints')
+            head['lastBreak'] = f'内存剩 {free:.1f} GB' if free < HIGH else '磁盘读数不全'
         if free >= LOW and (free >= HIGH or 'coolSince' not in state):
             if free < PAIR_FREE or len(point) < 5 or not point[4]:
                 state.pop('pairSince', None)
@@ -150,6 +203,8 @@ def observe(state, point):
             state['held'] = False
             state['diskHeld'] = False
             state.pop('coolSince', None)
+    if head and state.get('held'):
+        recovery_sample(head, now, cpu, free, disk if complete else None)
     reason = ''
     if free < LOW:
         reason = f'可用内存 {free:.1f} GiB，低于 {LOW} GiB'
@@ -169,7 +224,7 @@ def observe(state, point):
             elif disk > DISK_COOL:
                 blockers.append(f'磁盘忙碌 {disk:.1f}%，需 ≤{DISK_COOL}%')
             else:
-                blockers.append('磁盘已回落，仍需连续稳定')
+                blockers.append('磁盘已回落')
         if blockers:
             reason = '；'.join(blockers) + f'，连续稳定 {RECOVERY} 秒后恢复'
         else:
@@ -299,6 +354,10 @@ def waiting_reason(state, item, recent=True):
     if not recent:
         return '等待新的负载读数'
     if state.get('reason'):
+        if not running and head_waiter(state) is item and state.get('held'):
+            progress = recovery_progress(item, state['samples'][-1][0])
+            if progress and progress['ready']:
+                return ''
         return state['reason']
     if running:
         seconds = pair_seconds(state)
@@ -352,8 +411,12 @@ class Ticket:
             if not any(q['id'] == self.id for q in queue):
                 queue.append(dict(id=self.id, kind=self.kind, owner=self.owner,
                                   owners=[identity(os.getpid())], since=self.started, running=False,
+                                  frontAt=None,
                                   project=self.project, service=self.service, requester=self.requester,
                                   activity=self.activity))
+            head = head_waiter(state)
+            if head and head['frontAt'] is None:
+                head['frontAt'] = max(head['since'], point[0])
             observe(state, point)
             item = next(q for q in queue if q['id'] == self.id)
             reason = waiting_reason(state, item)
@@ -371,6 +434,7 @@ class Ticket:
                 queue.remove(item)
                 queue.insert(queue.index(earlier), item)
             item.update(running=True, runAt=time.monotonic())
+            item.pop('recoveryPoints', None)
             state.pop('pairSince', None)
         self.admitted = True
         return ''
@@ -386,6 +450,9 @@ class Ticket:
     def close(self):
         with transaction(self.path) as state:
             state['queue'] = [q for q in state['queue'] if q['id'] != self.id]
+            head = head_waiter(state)
+            if head and head['frontAt'] is None:
+                head['frontAt'] = time.monotonic()
         self.admitted = False
 
 
@@ -402,6 +469,7 @@ def status(path=DB, *, panel=False):
         now, idle, total, free = raw[:4]
     with transaction(path) as state:
         recent = state.get('samples') and 0 <= now - state['samples'][-1][0] <= 6
+        head = head_waiter(state)
         tasks = [dict(kind=q['kind'], owner=q['owner'], category=category(q), activity=q.get('activity'),
                       waitReason='' if q['running'] else waiting_reason(state, q, recent),
                       state='running' if q['running'] else 'queued',
@@ -425,6 +493,15 @@ def status(path=DB, *, panel=False):
                     disk15s=state.get('disk') if recent else None,
                     maxTasks=2, readyTasks=int(ready), pairWait=pair_seconds(state) if recent else None,
                     samplingReason=state.get('reason') if recent else None, tasks=tasks)
+        for row, entry in zip(tasks, state['queue']):
+            if 'frontAt' not in entry:
+                continue  # 旧版申请没有分段时间，不倒推。
+            ahead = row['waitSeconds'] if entry['frontAt'] is None else min(
+                row['waitSeconds'], max(0, int(entry['frontAt'] - entry['since'])))
+            row.update(aheadSeconds=ahead, resourceSeconds=row['waitSeconds']-ahead)
+            if entry is head and recent and state.get('held'):
+                row['recovery'] = recovery_progress(head, state['samples'][-1][0])
+                row['lastBreak'] = head.get('lastBreak')
     if panel:
         from guard_panel import avd_status, job_usage
         if live:
@@ -436,6 +513,7 @@ def status(path=DB, *, panel=False):
         info.update(gate=None,
                     limits=dict(memoryLow=LOW, memoryHigh=HIGH, cpuHigh=BUSY, cpuLow=COOL,
                                 pairCpu=PAIR_CPU, pairDisk=PAIR_DISK, pairFree=PAIR_FREE,
+                                flexWindow=FLEX_WINDOW, flexTail=FLEX_TAIL,
                                 diskHigh=DISK_BUSY, diskLow=DISK_COOL, windowSeconds=WINDOW,
                                 recoverySeconds=RECOVERY))
         if recent:

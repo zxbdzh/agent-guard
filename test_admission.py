@@ -41,6 +41,86 @@ class Admission(unittest.TestCase):
         self.assertIn('原对话', item.poll())
         g.pair_request(action, item.id, active.id, self.sender, self.db)
 
+    def test_first_only_after_five_minutes_despite_short_cpu_spike(self):
+        # 从 15 秒起均值为 58%，中间有恰好 10 秒为 63%，末尾已连续稳定 15 秒。
+        first, other = self.ticket('A', 'avd'), self.ticket('B')
+        first.started = -245
+        with g.transaction(self.db) as state:
+            state['held'] = True
+        with patch('agent_guard.time.monotonic', lambda: self.t):
+            idle = {0: 0, 5: 210, 10: 420}
+            for t in range(0, 56, 5):
+                self.t = t
+                # 由上一窗口起点反算累积空闲时间，模拟同一个 15 秒计数器。
+                if t >= 15:
+                    idle[t] = idle[t-15] + (555 if t in (30,35) else 630)
+                with patch('agent_guard.sample', return_value=[t,idle[t],t*100,16]):
+                    self.assertTrue(other.poll() if t else first.poll())
+                    if t < 55:
+                        self.assertTrue(first.poll())
+                    if t == 50:
+                        row = g.status(self.db)['tasks'][0]
+                        self.assertEqual(row['recovery']['goodSeconds'], 25)
+                        self.assertIn('CPU', row['lastBreak'])
+            self.assertFalse(first.poll())
+            self.assertIn('单独运行', other.poll())
+            self.assertEqual(sum(q['state']=='running' for q in g.status(self.db)['tasks']), 1)
+
+    def test_recovery_window_is_not_a_timeout_or_a_second_slot(self):
+        def replay(bad=None):
+            head = dict(since=0, frontAt=260, running=False, kind='avd')
+            for t in range(260, 301, 5):
+                if bad == 'gap' and t == 275:
+                    continue
+                cpu, free, disk = (65 if t in (275,280) else 60), 14, 80
+                if t == 275 and isinstance(bad, tuple):
+                    cpu, free, disk = bad
+                g.recovery_sample(head, t, cpu, free, disk)
+            return head
+
+        head = replay()
+        self.assertTrue(g.recovery_progress(head, 300)['ready'])
+        self.assertIsNone(g.recovery_progress(head, 301))
+        head['since'] = 0.1
+        self.assertFalse(g.recovery_progress(head, 300)['ready'])
+        for bad in ('gap', (70,14,80), (60,13.99,80), (60,14,80.1), (60,14,None), (None,14,80)):
+            self.assertFalse(g.recovery_progress(replay(bad), 300)['ready'], bad)
+        g.recovery_sample(head, 301, 63, 14, 80)
+        g.recovery_sample(head, 306, 60, 14, 80)
+        self.assertFalse(g.recovery_progress(head, 306)['ready'])
+        # 同一时刻不同申请复用 CPU 点，但新读到的内存不足仍要取消防堵资格。
+        head = replay()
+        state = dict(held=True, reason='保护中', queue=[head], samples=[[300,0,0,15,{'0':[1,2]}]])
+        g.observe(state,[300.1,0,0,13,{'0':[1,2]}])
+        self.assertTrue(g.waiting_reason(state, head))
+
+    def test_recovery_uses_elapsed_time_not_number_of_polls(self):
+        # 同样 40 秒：过线 11 秒、结尾只稳定 9 秒都不能提前放行。
+        for start, end, ready in [(10,21,False), (22,31,False), (20,30,True)]:
+            head = dict(since=0)
+            for offset in sorted({*range(0,41,4), start, end}):
+                g.recovery_sample(head, 260+offset, 61 if start <= offset < end else 59, 14, 80)
+            result = g.recovery_progress(head,300)
+            self.assertEqual((result['goodSeconds'], result['tailSeconds'], result['ready']),
+                             (40-(end-start),40-end,ready))
+
+    def test_wait_split_starts_when_previous_command_leaves(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t):
+            first = self.start()
+            second = self.ticket('B', 'avd')
+            self.assertTrue(second.poll())
+            self.t = 35
+            first.close()
+            self.t, self.free = 40, 11
+            self.assertTrue(second.poll())
+            row = g.status(self.db)['tasks'][0]
+            self.assertEqual((row['aheadSeconds'], row['resourceSeconds'], row['waitSeconds']), (20,5,25))
+            self.assertIsNone(self.advance(second, 45))
+            self.free = 18
+            self.assertEqual(self.advance(second, 90), 85)
+            row = g.status(self.db)['tasks'][0]
+            self.assertEqual((row['aheadSeconds'], row['resourceSeconds']), (20,50))
+
     def test_only_this_pair_gets_two_slots(self):
         a, b, c = self.start(), self.ticket('B'), self.ticket('C')
         self.assertTrue(b.poll())
