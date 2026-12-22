@@ -18,7 +18,7 @@ English | [简体中文](README.zh-CN.md)
 
 ## Contents
 
-- **Getting started** · [What it solves](#what-it-solves) · [Install](#install) · [Quick start](#quick-start) · [Usage](#usage)
+- **Getting started** · [What it solves](#what-it-solves) · [Demo](#demo) · [Install](#install) · [Quick start](#quick-start) · [Usage](#usage)
 - **Scheduling and integration** · [Rules](#rules) · [Agent integration](#agent-integration) · [Optional integrations](#optional-integrations) · [Status and data](#status-and-data)
 - **Reference** · [Tests](#tests) · [Known limits](#known-limits) · [Docs](#docs) · [License](#license)
 
@@ -36,6 +36,12 @@ flowchart TD
 It only governs tasks that join the queue on this Windows machine. It installs no service, listens on no port, and changes neither the system nor your build environment.
 
 **Resource admission is not user authorization**: it only decides whether now is a good time to start; it does not approve any action for you.
+
+## Demo
+
+<img src="assets/brand/agent-guard-enter-18s.gif" alt="Three assistants crowd one Enter key; queued jobs take the gate in order and the key finally presses" width="480">
+
+18 seconds: three assistants all want the machine at once, so one Enter key will not press. Once the jobs join through `agent-guard run --`, they take the gate in order and that same key goes down. [1080p with sound on bilibili](https://www.bilibili.com/video/BV1dDUyzdELb/).
 
 ## Install
 
