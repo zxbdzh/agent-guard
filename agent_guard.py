@@ -134,6 +134,12 @@ def recovery_progress(item, end):
                 eligible=eligible, ready=eligible and end-start >= FLEX_WINDOW and good >= RECOVERY and tail >= FLEX_TAIL)
 
 
+def memory_reason(free):
+    if free < TEST_FREE:
+        return f'可用内存 {free:.1f} GiB，低于 {TEST_FREE} GiB，暂停新任务'
+    return f'可用内存 {free:.1f} GiB，普通任务需 ≥ {HIGH} GiB'
+
+
 def observe(state, point):
     now, idle, total, free = point[:4]
     history = state.setdefault('samples', [])
@@ -155,23 +161,23 @@ def observe(state, point):
             history.clear()
             state.pop('pairSince', None)
             state.pop('coolSince', None)
-    if head and (not history or not TEST_FREE <= free < HIGH or len(point) < 5 or not point[4]
-                 or len(history[-1]) < 5 or point[4].keys() != history[-1][4].keys()):
-        # 即使与其他轮询共用 CPU 点，内存越线、缺盘或采样中断也必须立即撤销资格。
-        head.pop('testSince', None)
     if history and now - history[-1][0] < 0.5:
-        # 多个会话同时轮询可复用 CPU 采样，但内存刚跌破保护线时不能沿用放行结果。
-        if len(point) < 5 or len(history[-1]) < 5 or point[4].keys() != history[-1][4].keys():
+        # 多人轮询时复用采样点；反复替换最后一点会让整个队列始终攒不够 15 秒。
+        missing = (len(point) < 5 or not point[4] or len(history[-1]) < 5
+                   or point[4].keys() != history[-1][4].keys())
+        if missing or free < PAIR_FREE:
             state.pop('pairSince', None)
-        if head and head.get('recoveryPoints') and (free < HIGH or len(point) < 5 or not point[4]
-                or len(history[-1]) < 5 or point[4].keys() != history[-1][4].keys()):
+        if head and (missing or not TEST_FREE <= free < HIGH):
+            head.pop('testSince', None)
+        if head and head.get('recoveryPoints') and (missing or free < HIGH):
             head.pop('recoveryPoints')
             head['lastBreak'] = f'内存剩 {free:.1f} GB' if free < HIGH else '磁盘读数不全'
-        if free >= LOW and (free >= HIGH or 'coolSince' not in state):
-            if free < PAIR_FREE or len(point) < 5 or not point[4]:
-                state.pop('pairSince', None)
-            return state['reason']
-        history.pop()
+        if free < HIGH:
+            state.pop('coolSince', None)
+            if free < LOW:
+                state['held'] = True
+            state['reason'] = memory_reason(free)
+        return state['reason']
     history.append(point)
     while len(history) > 1 and now - history[1][0] >= WINDOW:
         history.pop(0)
@@ -208,8 +214,9 @@ def observe(state, point):
             state['held'] = False
             state['diskHeld'] = False
             state.pop('coolSince', None)
-    if head and state.get('held'):
-        recovery_sample(head, now, cpu, free, disk if complete else None)
+    if head:
+        if state.get('held'):
+            recovery_sample(head, now, cpu, free, disk if complete else None)
         # 先独自等资源满五分钟，再用连续的实测时间；不清除重任务的保护状态。
         if (head['frontAt'] is not None and now - head['frontAt'] >= NOTICE
                 and TEST_FREE <= free < HIGH and cpu is not None and cpu <= PAIR_CPU
@@ -218,8 +225,9 @@ def observe(state, point):
         else:
             head.pop('testSince', None)
     reason = ''
-    if free < LOW:
-        reason = f'可用内存 {free:.1f} GiB，低于 {LOW} GiB'
+    # 普通任务至少需要 14 GiB；跌破 12 GiB 后仍要走原有的连续恢复观察。
+    if free < LOW or (free < HIGH and not state.get('held')):
+        reason = memory_reason(free)
     elif cpu is None:
         reason = f'正在采样 CPU（{int(now-start)}/{WINDOW} 秒）'
     elif cpu >= BUSY:
@@ -325,7 +333,7 @@ def conflict(active, item):
 
 def low_memory_test(state):
     head = head_waiter(state)
-    if not head or not state.get('held') or 'testSince' not in head:
+    if not head or 'testSince' not in head:
         return None
     # 只跨过尚未让行的已知重任务；不能越过同仓库的工作、未知边界或独占请求。
     projects = set()
@@ -565,7 +573,7 @@ def status(path=DB, *, panel=False):
             info.update(source='Windows', ticks=[idle, total], totalGiB=round(memory()[0], 2),
                         diskTicks=disks() if info['disk15s'] is None else {})
         info.update(gate=None,
-                    limits=dict(memoryLow=LOW, memoryHigh=HIGH, cpuHigh=BUSY, cpuLow=COOL,
+                    limits=dict(memoryLow=HIGH, memoryHigh=HIGH, memoryHold=LOW, cpuHigh=BUSY, cpuLow=COOL,
                                 pairCpu=PAIR_CPU, pairDisk=PAIR_DISK, pairFree=PAIR_FREE,
                                 testFree=TEST_FREE, testWindow=TEST_WINDOW,
                                 flexWindow=FLEX_WINDOW, flexTail=FLEX_TAIL,

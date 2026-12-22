@@ -93,10 +93,11 @@ For example, `agent-guard classify --medium -- npx tsc --noEmit` returns `medium
 
 | Situation | Condition |
 | --- | --- |
-| Hold new tasks | 15-second average CPU ≥ 70%, or available memory < 12 GiB, or the busiest physical disk averaging ≥ 95% busy over 15 seconds |
+| Normal admission | Requires at least 14 GiB of available memory. Below 10 GiB no new task may start. |
+| Trigger recovery hold | 15-second average CPU ≥ 70%, or available memory < 12 GiB, or the busiest physical disk averaging ≥ 95% busy over 15 seconds |
 | Recover | CPU ≤ 60% and memory ≥ 14 GiB; if disk protection was triggered, the busiest disk must also be ≤ 80%. Recovery needs 30 consecutive seconds |
 | Alternative for the first slot | If no task is running and the queue head has waited at least 5 minutes, its last 40 seconds must include 30 seconds at CPU ≤ 60%, including the last 10 uninterrupted. Throughout: CPU < 70%, free memory ≥ 14 GiB, busiest disk ≤ 80%, no missing samples. This never opens a second slot. |
-| Solo test under memory pressure | While admission is on hold and nothing is running, the head must first spend 5 minutes waiting for resources alone. Then require 60 continuous seconds with 10 ≤ available GiB < 14, CPU ≤ 45%, busiest disk ≤ 60% and complete readings. One scoped test may run alone until it exits. The normal hold stays in place. |
+| Solo test under memory pressure | While nothing is running, the head must first spend 5 minutes waiting for resources alone. Then require 60 continuous seconds with 10 ≤ available GiB < 14, CPU ≤ 45%, busiest disk ≤ 60% and complete readings. One scoped test may run alone until it exits. The normal hold stays in place. |
 | Open a second slot | 15-second CPU ≤ 45%, busiest disk ≤ 60%, available memory ≥ 18 GiB for 30 consecutive seconds; only one heavy plus one medium, or two medium, in different projects and with approval for this run |
 
 - **What is protected**: only newly started tasks; existing load is never ended. System suspend or interrupted sampling does not count toward the stability time.
@@ -133,7 +134,7 @@ Hook configuration fields differ between clients; point the command to `node <re
 
 1. In the original Agent, run `agent-guard status`. Only when a waiting item has `pairWith`, match it with the running item's `ref` and check both projects and tasks. Stay serial when a project is unclear, when both are in the same repo, or when there is a resource conflict.
 2. In the original Agent, pass the two `ref`s in the order waiting item, running item and run `agent-guard pair ask waitingRef runningRef`. On success, list both tasks in the original conversation and ask the user whether to allow this parallel run.
-3. Use `pair allow` only when the user explicitly agrees for this run; use `pair deny` to refuse. No answer means no parallelism, and already-approved serial tasks still run in their original order. Even with approval, the [load conditions](#rules) must hold.
+3. Use `pair allow` only when the user explicitly agrees for this run; use `pair deny` to refuse. No answer means no parallelism, and already-approved serial tasks still run according to the queue and yield rules. Even with approval, the [load conditions](#rules) must hold.
 
 ## Optional integrations
 

@@ -194,6 +194,22 @@ class Admission(unittest.TestCase):
             self.assertTrue(test.poll())
             self.assertEqual(self.advance(test, 570), 565)
 
+    def test_dense_polling_in_both_memory_bands_preserves_the_sampling_window(self):
+        for free in (11, 13.99):
+            head = dict(kind='go', running=False, since=0, frontAt=0, project=['A'])
+            test = dict(kind='medium:build', activity='test', smallTest=True, running=False, project=['B'])
+            state = dict(queue=[head, test])
+            # 很多等待者在两次采样之间轮询，不能让首个读数一直被覆盖，也不能提前放行。
+            for i in range(3601):
+                t = i / 10
+                g.observe(state, [t, 60*t, 100*t, free, {'0': [50*t, 100*t]}])
+                self.assertTrue(g.waiting_reason(state, head))
+                if i < 3600:
+                    self.assertTrue(g.waiting_reason(state, test))
+            self.assertFalse(g.waiting_reason(state, test))
+            g.observe(state, [360.1, 21606, 36010, 9.99, {'0': [18005, 36010]}])
+            self.assertTrue(g.waiting_reason(state, test))
+
     def test_low_memory_rechecks_cpu_and_each_disk_before_yield(self):
         for cpu, disk in ((46, 60), (45, 61)):
             head = dict(kind='go', running=False, since=0, frontAt=0, project=['A'])
