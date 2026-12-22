@@ -122,6 +122,114 @@ class Admission(unittest.TestCase):
             row = g.status(self.db)['tasks'][0]
             self.assertEqual((row['aheadSeconds'], row['resourceSeconds']), (20,50))
 
+    def small(self, name):
+        return g.Ticket('medium:build', path=self.db, project=[name], activity='test',
+                        requester=self.sender, small_test=True)
+
+    def test_low_memory_test_waits_at_front_and_keeps_the_slot_exclusive(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t):
+            first = self.start()
+            self.free = 10
+            test, other = self.small('A'), self.small('B')
+            self.assertTrue(test.poll())
+            self.assertTrue(other.poll())
+            self.t = 400  # 等前项的时间不能当作独自等资源。
+            first.close()
+            self.assertIsNone(self.advance(test, 755))
+            self.assertEqual(g.status(self.db)['readyTasks'], 0)
+            self.assertIn('55/60', g.status(self.db)['tasks'][0]['waitReason'])
+            self.t = 760
+            self.assertTrue(other.poll())
+            self.assertEqual(g.status(self.db)['readyTasks'], 1)
+            self.assertFalse(test.poll())
+            self.free = 20
+            self.assertIsNone(self.advance(other, 850))
+            row, waiting = g.status(self.db)['tasks']
+            self.assertTrue(row['lowMemoryTest'])
+            self.assertNotIn('pairWith', waiting)
+            with self.assertRaises(ValueError):
+                self.decide(other, test)
+            test.close()
+            self.assertFalse(other.poll())
+
+    def test_low_memory_crosses_heavy_backlog_only_once(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t):
+            self.free = 11
+            first, second = self.ticket('A', 'go'), self.ticket('B', 'cargo')
+            small, later = self.small('C'), self.small('D')
+            for item in (first, second, small, later):
+                self.assertTrue(item.poll())
+            self.assertIsNone(self.advance(first, 360))
+            status = g.status(self.db)
+            self.assertEqual(status['readyTasks'], 1)
+            self.assertEqual([q['waitReason'] == '' for q in status['tasks']], [False, False, True, False])
+            self.assertTrue(later.poll())
+            self.assertFalse(small.poll())
+            self.t = 380
+            small.close()
+            self.assertIsNone(self.advance(later, 750))
+            head, mid, tail = g.status(self.db)['tasks']
+            self.assertEqual([row['ref'] for row in (head, mid, tail)], [first.id, second.id, later.id])
+            self.assertEqual((head['aheadSeconds'], head['resourceSeconds']), (20, 730))
+            first.close()
+            self.assertIsNone(self.advance(later, 1110))
+            self.free = 14
+            self.assertEqual(self.advance(second, 1150), 1145)
+
+    def test_low_memory_restarts_on_bad_or_missing_readings(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t):
+            self.free = 10
+            test = self.small('A')
+            self.assertTrue(test.poll())
+            self.assertIsNone(self.advance(test, 355))
+            self.free = 9.99
+            self.assertTrue(test.poll())  # 同一时刻更新内存，不能沿用旧资格。
+            self.free = 10
+            self.assertIsNone(self.advance(test, 415))
+            self.disk = None
+            self.assertTrue(test.poll())
+            self.disk = 60
+            self.assertIsNone(self.advance(test, 475))
+            self.t = 490
+            self.assertTrue(test.poll())
+            self.assertEqual(self.advance(test, 570), 565)
+
+    def test_low_memory_rechecks_cpu_and_each_disk_before_yield(self):
+        for cpu, disk in ((46, 60), (45, 61)):
+            head = dict(kind='go', running=False, since=0, frontAt=0, project=['A'])
+            test = dict(kind='medium:build', activity='test', smallTest=True, running=False, project=['B'])
+            state = dict(queue=[head, test])
+            for t in range(285, 361, 5):
+                g.observe(state, [t, (100-cpu)*t, 100*t, 11, {'0': [95*t, 100*t], '1': [(100-disk)*t, 100*t]}])
+            self.assertTrue(g.waiting_reason(state, test))
+            self.assertNotIn('yielded', head)
+
+    def test_low_memory_never_skips_a_barrier_or_an_earlier_test(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t):
+            self.free = 11
+            for blocker in (self.ticket('A', 'avd'), self.ticket('A', 'virtualbox'),
+                            self.ticket(None, 'build'), self.ticket('B', 'go'),
+                            self.ticket('A'), self.ticket('A', 'medium:build'),
+                            g.Ticket('medium:build', path=self.db, project=['A'], service=True)):
+                with self.subTest(kind=blocker.kind, project=blocker.project):
+                    test = self.small('B')
+                    self.assertTrue(blocker.poll())
+                    self.assertIsNone(self.advance(test, self.t + 375))
+                    self.assertEqual(g.status(self.db)['readyTasks'], 0)
+                    blocker.close()
+                    test.close()
+
+    def test_low_memory_needs_a_single_explicit_test_not_a_medium_hint(self):
+        for command in ('python -B -m unittest test_guard.Guard.test_queue', 'python -m pytest test_x.py::test_one',
+                        'pytest -q test_x.py', 'node --test a.test.js', 'vitest run a.test.ts',
+                        'pnpm exec vitest run one.test.ts', 'jest --runInBand one.test.js', 'go test ./one'):
+            self.assertTrue(cli.small_test(command.split(), 'medium'), command)
+        for command in ('npm test', 'node test_all.js', 'python -m unittest discover', 'pytest one.py two.py',
+                        'vitest a.test.ts', 'node --test a?.js', 'npx tsc --noEmit', 'go test ./...',
+                        'cargo test -p large', 'gradlew test', 'unknown test'):
+            self.assertFalse(cli.small_test(command.split(), 'medium'), command)
+        self.assertFalse(cli.small_test(['pytest', 'test_x.py'], 'heavy'))
+
     def test_only_this_pair_gets_two_slots(self):
         a, b, c = self.start(), self.ticket('B'), self.ticket('C')
         self.assertTrue(b.poll())
@@ -343,6 +451,7 @@ class Admission(unittest.TestCase):
             self.assertEqual(cli.run([sys.executable,'-m','pytest','test_a.py'], medium=True), 7)
             spawn.return_value.wait.assert_called_once_with()
             self.assertTrue(ticket.call_args.args[0].startswith('medium:'))
+            self.assertTrue(ticket.call_args.kwargs['small_test'])
             ticket.return_value.close.assert_called_once()
 
 

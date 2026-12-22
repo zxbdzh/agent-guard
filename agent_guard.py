@@ -15,6 +15,7 @@ FLEX_WINDOW, FLEX_TAIL = 40, 10
 LOW, HIGH = 12, 14  # GiB，留给桌面和已有工作负载
 BUSY, COOL = 70, 60
 PAIR_CPU, PAIR_DISK, PAIR_FREE = 45, 60, 18
+TEST_FREE, TEST_WINDOW = 10, 60  # 低内存只允许明确的局部测试独占，CPU / 磁盘沿用双名额的保守标准。
 DISK_BUSY, DISK_COOL = 95, 80
 win = c.WinDLL('kernel32', use_last_error=True)
 win.OpenProcess.restype = c.c_void_p
@@ -154,6 +155,10 @@ def observe(state, point):
             history.clear()
             state.pop('pairSince', None)
             state.pop('coolSince', None)
+    if head and (not history or not TEST_FREE <= free < HIGH or len(point) < 5 or not point[4]
+                 or len(history[-1]) < 5 or point[4].keys() != history[-1][4].keys()):
+        # 即使与其他轮询共用 CPU 点，内存越线、缺盘或采样中断也必须立即撤销资格。
+        head.pop('testSince', None)
     if history and now - history[-1][0] < 0.5:
         # 多个会话同时轮询可复用 CPU 采样，但内存刚跌破保护线时不能沿用放行结果。
         if len(point) < 5 or len(history[-1]) < 5 or point[4].keys() != history[-1][4].keys():
@@ -179,7 +184,7 @@ def observe(state, point):
         for key, (rest, ticks) in point[4].items():
             if key in previous:
                 a, b = previous[key]
-                if ticks > b and rest >= a:
+                if ticks > b and 0 <= rest - a <= ticks - b:
                     disk = max(disk or 0, 100 * (1 - (rest-a) / (ticks-b)))
                 else:
                     complete = False
@@ -205,6 +210,13 @@ def observe(state, point):
             state.pop('coolSince', None)
     if head and state.get('held'):
         recovery_sample(head, now, cpu, free, disk if complete else None)
+        # 先独自等资源满五分钟，再用连续的实测时间；不清除重任务的保护状态。
+        if (head['frontAt'] is not None and now - head['frontAt'] >= NOTICE
+                and TEST_FREE <= free < HIGH and cpu is not None and cpu <= PAIR_CPU
+                and complete and disk is not None and 0 <= disk <= PAIR_DISK):
+            head.setdefault('testSince', now)
+        else:
+            head.pop('testSince', None)
     reason = ''
     if free < LOW:
         reason = f'可用内存 {free:.1f} GiB，低于 {LOW} GiB'
@@ -298,6 +310,8 @@ def category(item):
 
 
 def conflict(active, item):
+    if active.get('lowMemoryTest'):
+        return '低内存放行的局部测试须单独运行'
     if 'exclusive' in (category(active), category(item)):
         return '虚拟机启动期间单独运行'
     if not active.get('project') or not item.get('project'):
@@ -307,6 +321,23 @@ def conflict(active, item):
     if category(active) == category(item) == 'heavy':
         return '已有一个大任务在跑'
     return ''
+
+
+def low_memory_test(state):
+    head = head_waiter(state)
+    if not head or not state.get('held') or 'testSince' not in head:
+        return None
+    # 只跨过尚未让行的已知重任务；不能越过同仓库的工作、未知边界或独占请求。
+    projects = set()
+    for item in state['queue']:
+        if not item.get('project') or item['running']:
+            return None
+        if category(item) == 'medium' and item.get('smallTest') and item.get('activity') == 'test':
+            return item if projects.isdisjoint(item['project']) else None
+        if category(item) != 'heavy' or item.get('yielded'):
+            return None
+        projects.update(item['project'])
+    return None
 
 
 def candidate(queue):
@@ -335,6 +366,14 @@ def waiting_reason(state, item, recent=True):
     running = [q for q in queue if q['running']]
     if len(running) >= 2:
         return '两个名额都在使用中'
+    if not running and recent:
+        solo = low_memory_test(state)
+        if solo:
+            elapsed = state['samples'][-1][0] - queue[0]['testSince']
+            if elapsed >= TEST_WINDOW:
+                return '' if item is solo else '等待局部测试单独运行'
+            if item is solo:
+                return f'低内存单跑：等待负载连续稳定（{int(elapsed)}/{TEST_WINDOW} 秒）'
     chosen, _ = candidate(queue)
     if running:
         active = running[0]
@@ -386,8 +425,10 @@ def pair_request(action, request, peer, sender, path=DB):
 
 
 class Ticket:
-    def __init__(self, kind, owner=None, path=DB, *, project=None, service=False, requester=None, activity=None):
+    def __init__(self, kind, owner=None, path=DB, *, project=None, service=False, requester=None,
+                 activity=None, small_test=False):
         self.activity = activity
+        self.small_test = small_test
         self.project = project
         self.service = service
         self.requester = requester
@@ -413,7 +454,7 @@ class Ticket:
                                   owners=[identity(os.getpid())], since=self.started, running=False,
                                   frontAt=None,
                                   project=self.project, service=self.service, requester=self.requester,
-                                  activity=self.activity))
+                                  activity=self.activity, smallTest=self.small_test))
             head = head_waiter(state)
             if head and head['frontAt'] is None:
                 head['frontAt'] = max(head['since'], point[0])
@@ -425,14 +466,26 @@ class Ticket:
                 if self.kind in EXCLUSIVE and first is not item:
                     return f'前面有 {first["kind"]} ({first["owner"]})：{reason}'
                 return reason
-            chosen, earlier = candidate(queue)
-            if chosen is not item:
-                return '按顺序等待前面的任务'
-            if earlier:
-                earlier['yielded'] = True
+            if low_memory_test(state) is item:
+                item['lowMemoryTest'] = True
+                # 真正取得名额才消费让行次数。被让行的队首暂停累计独自等资源的时间。
+                skipped = queue[:queue.index(item)]
+                if skipped:
+                    head['priorResource'] = max(0, point[0] - head['frontAt'])
+                    head['frontAt'] = None
+                    head.pop('testSince', None)
+            else:
+                chosen, earlier = candidate(queue)
+                if chosen is not item:
+                    return '按顺序等待前面的任务'
+                skipped = [earlier] if earlier else []
+            if skipped:
+                for earlier in skipped:
+                    earlier['yielded'] = True
                 # 旧入口只认识队首，运行项始终排在等待项之前。
                 queue.remove(item)
-                queue.insert(queue.index(earlier), item)
+                queue.insert(queue.index(skipped[0]), item)
+            item.pop('testSince', None)
             item.update(running=True, runAt=time.monotonic())
             item.pop('recoveryPoints', None)
             state.pop('pairSince', None)
@@ -487,8 +540,7 @@ def status(path=DB, *, panel=False):
                         and not conflict(active, entry)):
                     task['pairWith'] = active['id']
         # 这是此刻已有条件放行的项数，不预测下一轮采样或用户的决定。
-        next_task, _ = candidate(state['queue'])
-        ready = bool(next_task and not waiting_reason(state, next_task, recent))
+        ready = any(task['state'] == 'queued' and not task['waitReason'] for task in tasks)
         info = dict(availableGiB=round(free, 2), cpu15s=state['cpu'] if recent else None,
                     disk15s=state.get('disk') if recent else None,
                     maxTasks=2, readyTasks=int(ready), pairWait=pair_seconds(state) if recent else None,
@@ -496,8 +548,10 @@ def status(path=DB, *, panel=False):
         for row, entry in zip(tasks, state['queue']):
             if 'frontAt' not in entry:
                 continue  # 旧版申请没有分段时间，不倒推。
-            ahead = row['waitSeconds'] if entry['frontAt'] is None else min(
-                row['waitSeconds'], max(0, int(entry['frontAt'] - entry['since'])))
+            if entry.get('lowMemoryTest'):
+                row['lowMemoryTest'] = True
+            end = now if entry['frontAt'] is None else entry['frontAt']
+            ahead = min(row['waitSeconds'], max(0, int(end - entry['since'] - entry.get('priorResource', 0))))
             row.update(aheadSeconds=ahead, resourceSeconds=row['waitSeconds']-ahead)
             if entry is head and recent and state.get('held'):
                 row['recovery'] = recovery_progress(head, state['samples'][-1][0])
@@ -513,6 +567,7 @@ def status(path=DB, *, panel=False):
         info.update(gate=None,
                     limits=dict(memoryLow=LOW, memoryHigh=HIGH, cpuHigh=BUSY, cpuLow=COOL,
                                 pairCpu=PAIR_CPU, pairDisk=PAIR_DISK, pairFree=PAIR_FREE,
+                                testFree=TEST_FREE, testWindow=TEST_WINDOW,
                                 flexWindow=FLEX_WINDOW, flexTail=FLEX_TAIL,
                                 diskHigh=DISK_BUSY, diskLow=DISK_COOL, windowSeconds=WINDOW,
                                 recoverySeconds=RECOVERY))

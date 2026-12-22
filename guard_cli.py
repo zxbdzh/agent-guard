@@ -354,6 +354,27 @@ def workload(argv, medium, service):
     return 'medium' if single_test or (medium and limited) else 'heavy'
 
 
+def small_test(argv, group):
+    # 不接受 --medium 扩大的范围、脚本别名或会隐式构建整个项目的测试命令。
+    if group != 'medium' or workload(argv, False, False) != 'medium':
+        return False
+    if any(re.search(r'[?\[\]{}]', arg) for arg in argv[1:]):
+        return False
+    tool, args = Path(argv[0]).stem.lower(), argv[1:]
+    if tool in ('python', 'python3', 'py'):
+        return '-m' in args and args[args.index('-m')+1] in ('unittest', 'pytest')
+    if tool == 'node':
+        return args[:1] == ['--test']
+    if tool == 'go':
+        return args[:1] == ['test']
+    if tool in ('pnpm', 'npm', 'yarn', 'npx'):
+        offset = 2 if args[:2] == ['exec', '--'] else 1 if args[:1] == ['exec'] else 0
+        if args[offset:offset+1] not in (['vitest'], ['jest']):
+            return False
+        tool, args = args[offset], args[offset+1:]
+    return tool in ('pytest', 'jest') or (tool == 'vitest' and (args[:1] == ['run'] or '--run' in args))
+
+
 def activity(argv, group):
     if group == 'service':
         return 'service'
@@ -446,6 +467,7 @@ def run(argv, medium=False, service=False):
     directory, head = workspace()
     project = project_keys(argv)
     ticket = Ticket('medium:' + kind if medium else kind, project=project,
+                    small_test=small_test(argv, group),
                     activity=activity(argv, group), service=group == 'service', requester=requester(parent=True) if project else None)
     child = job = None
     try:
