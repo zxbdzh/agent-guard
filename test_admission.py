@@ -126,6 +126,58 @@ class Admission(unittest.TestCase):
         return g.Ticket('medium:build', path=self.db, project=[name], activity='test',
                         requester=self.sender, small_test=True)
 
+    def test_backlogged_medium_head_gets_one_fresh_stable_window(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t):
+            active = self.start()
+            head = g.Ticket('medium:build', path=self.db, project=['A'], activity='build')
+            other = self.small('B')
+            self.assertTrue(head.poll())
+            self.assertTrue(other.poll())
+            self.t, self.free = 900, 13.4
+            active.close()
+            self.assertTrue(head.poll())
+            self.assertIsNone(self.advance(head, 970))  # 断档后先积累 15 秒读数，再观察 60 秒。
+            self.assertIn('55/60', g.status(self.db)['tasks'][0]['waitReason'])
+            self.t = 975
+            self.assertTrue(other.poll())
+            self.assertEqual(g.status(self.db)['readyTasks'], 1)
+            self.assertFalse(head.poll())
+            self.free = 20
+            self.assertIsNone(self.advance(other, 1040))
+            running, waiting = g.status(self.db)['tasks']
+            self.assertTrue(running['soloMedium'])
+            self.assertNotIn('pairWith', waiting)
+            head.close()
+            self.assertFalse(other.poll())
+
+    def test_medium_solo_guards_and_short_dips(self):
+        def replay(**changes):
+            head = dict(kind='medium:build', activity='check', project=['A'], running=False, since=0, frontAt=0)
+            head.update(changes)
+            state = dict(queue=[head])
+            for t in range(285, 361, 5):
+                g.observe(state, [t, 55*t, 100*t, 12, {'0': [40*t, 100*t]}])
+                if t < 360:
+                    self.assertTrue(g.waiting_reason(state, head))
+            return state, head
+
+        for changes in ({'kind': 'build'}, {'kind': 'avd'}, {'service': True}, {'project': None},
+                        {'activity': 'command'}, {'activity': 'package'}, {'since': 61}):
+            self.assertTrue(g.waiting_reason(*replay(**changes)), changes)
+        state, head = replay()
+        self.assertFalse(g.waiting_reason(state, head))
+        g.observe(state, [360.1, 19805, 36010, 11.99, {'0': [14404, 36010]}])
+        self.assertTrue(g.waiting_reason(state, head))
+        for idle, disk in ((54, 40), (55, 39), (55, None)):
+            state, head = replay()
+            g.observe(state, [365, 55*360 + 5*idle, 36500, 13, {} if disk is None else {'0': [14400+5*disk, 36500]}])
+            self.assertTrue(g.waiting_reason(state, head))
+        # 卡在恢复线附近时，短暂高于 14 GiB 的好读数也能计入中量单跑时间。
+        state, head = replay(activity='test', smallTest=True)
+        g.observe(state, [365, 55*365, 36500, 14.1, {'0': [14600, 36500]}])
+        g.observe(state, [370, 55*370, 37000, 13.5, {'0': [14800, 37000]}])
+        self.assertFalse(g.waiting_reason(state, head))
+
     def test_low_memory_test_waits_at_front_and_keeps_the_slot_exclusive(self):
         with patch('agent_guard.time.monotonic', lambda: self.t):
             first = self.start()

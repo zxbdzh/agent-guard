@@ -103,6 +103,7 @@ For example, `agent-guard classify --medium -- npx tsc --noEmit` returns `medium
 | Trigger recovery hold | 15-second average CPU ≥ 70%, or available memory < 12 GiB, or the busiest physical disk averaging ≥ 95% busy over 15 seconds |
 | Recover | CPU ≤ 60% and memory ≥ 14 GiB; if disk protection was triggered, the busiest disk must also be ≤ 80%. Recovery needs 30 consecutive seconds |
 | Alternative for the first slot | If no task is running and the queue head has waited at least 5 minutes, its last 40 seconds must include 30 seconds at CPU ≤ 60%, including the last 10 uninterrupted. Throughout: CPU < 70%, free memory ≥ 14 GiB, busiest disk ≤ 80%, no missing samples. This never opens a second slot. |
+| Medium task at the front | After 5 minutes in the queue, a known project's medium build, check or test can run alone. With no running tasks, the head needs 60 consecutive seconds of complete readings with ≥ 12 GiB available, CPU ≤ 45% and busiest disk ≤ 60%. A different task cannot use that time. |
 | Solo test under memory pressure | While nothing is running, the head must first spend 5 minutes waiting for resources alone. Then require 60 continuous seconds with 10 ≤ available GiB < 14, CPU ≤ 45%, busiest disk ≤ 60% and complete readings. One scoped test may run alone until it exits. The normal hold stays in place. |
 | Open a second slot | 15-second CPU ≤ 45%, busiest disk ≤ 60%, available memory ≥ 18 GiB for 30 consecutive seconds; only one heavy plus one medium, or two medium, in different projects and with approval for this run |
 
@@ -161,6 +162,7 @@ Hook configuration fields differ between clients; point the command to `node <re
 | `waitSeconds` / `runSeconds` | Seconds waited before entry / seconds run so far. |
 | `aheadSeconds` / `resourceSeconds` | Time waiting behind other tasks / time waiting at the front for resources. Older requests may omit these fields. |
 | `recovery` / `lastBreak` | When held, the queue head can report its recovery window, total qualifying seconds, consecutive seconds at the end, and the last interruption. |
+| `soloMedium` | A medium task started under the 12 GiB rule and holds the only slot until it exits. |
 | `lowMemoryTest` | When `true`, this test was admitted under the low-memory rule and cannot share its slot. |
 | `owner` | Terminal or process label, **not a credential**. |
 | `availableGiB` | Available physical memory right now, in GiB. |

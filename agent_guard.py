@@ -169,6 +169,8 @@ def observe(state, point):
             state.pop('pairSince', None)
         if head and (missing or not TEST_FREE <= free < HIGH):
             head.pop('testSince', None)
+        if head and (missing or free < LOW):
+            head.pop('mediumSince', None)
         if head and head.get('recoveryPoints') and (missing or free < HIGH):
             head.pop('recoveryPoints')
             head['lastBreak'] = f'内存剩 {free:.1f} GB' if free < HIGH else '磁盘读数不全'
@@ -217,10 +219,18 @@ def observe(state, point):
     if head:
         if state.get('held'):
             recovery_sample(head, now, cpu, free, disk if complete else None)
-        # 先独自等资源满五分钟，再用连续的实测时间；不清除重任务的保护状态。
-        if (head['frontAt'] is not None and now - head['frontAt'] >= NOTICE
-                and TEST_FREE <= free < HIGH and cpu is not None and cpu <= PAIR_CPU
-                and complete and disk is not None and 0 <= disk <= PAIR_DISK):
+        quiet = (cpu is not None and cpu <= PAIR_CPU and complete
+                 and disk is not None and 0 <= disk <= PAIR_DISK)
+        # 排了很久的中量任务只在队首重新实测。内存短暂回升不清零，也不继承前项的读数。
+        if (quiet and free >= LOW and head['frontAt'] is not None and now - head['since'] >= NOTICE
+                and category(head) == 'medium' and head.get('project')
+                and head.get('activity') in ('build', 'check', 'test')):
+            head.setdefault('mediumSince', now)
+        else:
+            head.pop('mediumSince', None)
+        # 更低内存仍只允许原来的单目标测试，且必须先独自等资源满五分钟。
+        if (quiet and head['frontAt'] is not None and now - head['frontAt'] >= NOTICE
+                and TEST_FREE <= free < HIGH):
             head.setdefault('testSince', now)
         else:
             head.pop('testSince', None)
@@ -318,6 +328,8 @@ def category(item):
 
 
 def conflict(active, item):
+    if active.get('soloMedium'):
+        return '低内存放行的中量任务须单独运行'
     if active.get('lowMemoryTest'):
         return '低内存放行的局部测试须单独运行'
     if 'exclusive' in (category(active), category(item)):
@@ -329,6 +341,12 @@ def conflict(active, item):
     if category(active) == category(item) == 'heavy':
         return '已有一个大任务在跑'
     return ''
+
+
+def medium_seconds(state, item):
+    if not state.get('reason') or 'mediumSince' not in item or head_waiter(state) is not item:
+        return 0
+    return int(state['samples'][-1][0] - item['mediumSince'])
 
 
 def low_memory_test(state):
@@ -375,6 +393,8 @@ def waiting_reason(state, item, recent=True):
     if len(running) >= 2:
         return '两个名额都在使用中'
     if not running and recent:
+        if medium_seconds(state, item) >= TEST_WINDOW:
+            return ''
         solo = low_memory_test(state)
         if solo:
             elapsed = state['samples'][-1][0] - queue[0]['testSince']
@@ -405,6 +425,8 @@ def waiting_reason(state, item, recent=True):
             progress = recovery_progress(item, state['samples'][-1][0])
             if progress and progress['ready']:
                 return ''
+        if (elapsed := medium_seconds(state, item)) and state['samples'][-1][3] < HIGH:
+            return f'中量任务单跑：等待负载连续稳定（{elapsed}/{TEST_WINDOW} 秒）'
         return state['reason']
     if running:
         seconds = pair_seconds(state)
@@ -474,7 +496,10 @@ class Ticket:
                 if self.kind in EXCLUSIVE and first is not item:
                     return f'前面有 {first["kind"]} ({first["owner"]})：{reason}'
                 return reason
-            if low_memory_test(state) is item:
+            if medium_seconds(state, item) >= TEST_WINDOW:
+                item['soloMedium'] = True
+                skipped = []
+            elif low_memory_test(state) is item:
                 item['lowMemoryTest'] = True
                 # 真正取得名额才消费让行次数。被让行的队首暂停累计独自等资源的时间。
                 skipped = queue[:queue.index(item)]
@@ -494,6 +519,7 @@ class Ticket:
                 queue.remove(item)
                 queue.insert(queue.index(skipped[0]), item)
             item.pop('testSince', None)
+            item.pop('mediumSince', None)
             item.update(running=True, runAt=time.monotonic())
             item.pop('recoveryPoints', None)
             state.pop('pairSince', None)
@@ -558,6 +584,8 @@ def status(path=DB, *, panel=False):
                 continue  # 旧版申请没有分段时间，不倒推。
             if entry.get('lowMemoryTest'):
                 row['lowMemoryTest'] = True
+            if entry.get('soloMedium'):
+                row['soloMedium'] = True
             end = now if entry['frontAt'] is None else entry['frontAt']
             ahead = min(row['waitSeconds'], max(0, int(end - entry['since'] - entry.get('priorResource', 0))))
             row.update(aheadSeconds=ahead, resourceSeconds=row['waitSeconds']-ahead)
