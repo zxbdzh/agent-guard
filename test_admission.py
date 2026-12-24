@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import chdir
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -280,6 +281,54 @@ class Admission(unittest.TestCase):
             a.close()
             self.assertFalse(b.poll())
             b.close()
+
+    def test_single_config_checks_need_evidence_not_a_script_label(self):
+        command = ['npm.cmd', 'run', 'check']
+        with chdir(self.db.parent), patch('guard_cli.subprocess.Popen') as spawn:
+            config = Path('tsconfig.json')
+            config.write_text('{"include":["src/**/*.ts"]}')
+            file = Path('package.json')
+            scripts = {'check': 'svelte-check --tsconfig ./tsconfig.json'}
+            def save():
+                file.write_text(json.dumps(dict(name='local', scripts=scripts)))
+            save()
+            first = cli.identify(command)
+            self.assertEqual((first.category, first.activity), ('medium', 'check'))
+            # 临时目录上级可能已有用户自己的 package.json，不能让测试依赖宿主项目布局。
+            with patch('guard_scope.nested_package', return_value=False):
+                self.assertTrue(cli.project_keys(command, first))
+            with patch('guard_scope.nested_package', return_value=True):
+                self.assertIsNone(cli.project_keys(command, first))
+            self.assertEqual(cli.identify(['svelte-check','--tsconfig','tsconfig.json']).category, 'medium')
+            config.write_text('{"references":[{"path":"../shared"}]}')
+            self.assertEqual(cli.identify(command).category, 'heavy')
+            config.write_text('{}')
+            self.assertNotEqual(cli.identify(command).definition, first.definition)
+            for key, body in [('precheck','npm run build'), ('postcheck','tsc -b'),
+                              ('check','tsc --noEmit && exit'), ('check','svelte-check --tsconfig ../tsconfig.json'),
+                              ('check','tsc --noEmit -b')]:
+                scripts[key] = body
+                save()
+                self.assertEqual(cli.identify(command, True).category, 'heavy')
+                scripts.pop(key)
+            spawn.assert_not_called()
+
+    def test_unknown_temp_project_and_changed_script(self):
+        with chdir(self.db.parent):
+            Path('Probe.csproj').write_text('<Project/>')
+            dotnet = ['dotnet', 'run', '--project', 'Probe.csproj']
+            self.assertIsNone(cli.project_keys(dotnet, cli.identify(dotnet)))
+            self.assertIsNone(cli.project_keys(['pwsh','-File','opaque.ps1']))
+            file = Path('package.json')
+            file.write_text('{"name":"probe","scripts":{"check":"tsc --noEmit"}}')
+            Path('tsconfig.json').write_text('{}')
+            with (patch('guard_cli.inherited_slot', return_value=False), patch('guard_cli.caller', return_value=self.sender),
+                  patch('guard_cli.Ticket'),
+                  patch('guard_cli.requester', return_value=None), patch('guard_cli.resolve', return_value=sys.executable),
+                  patch('guard_cli.wait_for_turn', side_effect=lambda *_: file.write_text('{}')),
+                  patch('guard_cli.subprocess.Popen') as spawn, self.assertRaisesRegex(ValueError, '任务定义')):
+                cli.run(['npm', 'run', 'check'])
+            spawn.assert_not_called()
 
     def test_no_overlap_same_repository_unknown_large_or_vm(self):
         a = self.start()

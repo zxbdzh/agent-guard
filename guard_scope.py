@@ -1,0 +1,133 @@
+"""只读、定长的目标证据。始终以真实执行目录解析；不调用 Shell 或项目工具。"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from typing import NamedTuple
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, separators=(',', ':')).encode()).hexdigest()
+
+
+class Scope(NamedTuple):
+    category: str
+    activity: str
+    source: str
+    definition: str
+    hint: tuple = ()
+
+
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError('配置项重复')
+    return obj
+
+
+def _config(name):
+    here = Path.cwd().resolve()
+    path = (here / name).resolve(strict=True)
+    if not path.is_relative_to(here) or not path.is_file():
+        raise ValueError('目标不在项目内')
+    with path.open('rb') as stream:
+        raw = stream.read(131073)
+    if len(raw) > 131072:
+        raise ValueError('超出单项配置识别范围')
+    obj = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique)
+    if not isinstance(obj, dict):
+        raise ValueError('非项目配置')
+    return obj, hashlib.sha256(raw).hexdigest()
+
+
+def _single_config(name):
+    # 只接受项目内单个独立配置；不递归加载继承树，不展开通配符。
+    if not re.fullmatch(r'(?:\./)?[\w.-]+\.json', name):
+        raise ValueError('目标不明确')
+    obj, stamp = _config(name)
+    opts = obj.get('compilerOptions', {})
+    if ('extends' in obj or 'references' in obj or not isinstance(opts, dict) or
+            any(k in opts for k in ('outDir', 'outFile', 'tsBuildInfoFile', 'incremental', 'composite',
+                                    'plugins', 'paths', 'rootDirs', 'typeRoots', 'baseUrl', 'rootDir'))):
+        raise ValueError('目标或产物可能跨项目')
+    for field in ('files', 'include', 'exclude'):
+        paths = obj.get(field, [])
+        if not isinstance(paths, list) or not all(isinstance(p, str) and not Path(p).anchor and
+                '..' not in Path(p).parts and ':' not in p for p in paths):
+            raise ValueError('输入范围不明确')
+    return stamp
+
+
+def inspect(argv, category, activity):
+    """普通命令沿用 CLI 判定；只把能独立核对的包装命令作为单项目检查。"""
+    tool = Path(argv[0]).stem.lower()
+    args = argv[1:]
+    base = Scope(category, activity, '命令范围' if activity != 'command' else '范围未知', digest(argv))
+    if category == 'service':
+        return base
+    package = tool in ('npm', 'pnpm', 'yarn', 'bun') and args[:1] == ['run']
+    if not package and tool != 'svelte-check':
+        return base
+    stamps = []
+    try:
+        if package:
+            if len(args) != 2 or not re.fullmatch(r'[\w:-]+', args[1]):
+                return Scope('heavy', activity, '范围未知', base.definition)
+            name = args[1]
+            obj, stamp = _config('package.json')
+            stamps.append(stamp)
+            scripts = obj.get('scripts')
+            if (not isinstance(scripts, dict) or 'workspaces' in obj or any(
+                    os.getenv(k) for k in ('npm_config_workspace', 'npm_config_workspaces',
+                                           'npm_config_script_shell', 'npm_config_prefix'))):
+                raise ValueError('脚本入口不明确')
+            if re.search(r'(^|:)(build|pack|package|dist|publish|release|e2e|test:all)(:|$)', name, re.I):
+                return Scope('heavy', activity, '完整构建或打包', digest([argv, stamps]))
+            if any(k + name in scripts for k in ('pre', 'post')):
+                raise ValueError('还有其他步骤')
+            script = scripts.get(name)
+            if not isinstance(script, str) or not re.fullmatch(r'[a-zA-Z0-9_. /-]{1,256}', script):
+                raise ValueError('非单条静态调用')
+            words = script.split()
+        else:
+            words = [tool, *args]
+        if len(words) == 3 and words[:2] == ['svelte-check', '--tsconfig']:
+            config = words[2]
+        elif (len(words) in (2, 4) and words[0] in ('tsc', 'vue-tsc') and words[1] == '--noEmit'
+              and (len(words) == 2 or words[2] in ('-p', '--project'))):
+            config = words[3] if len(words) == 4 else 'tsconfig.json'
+        else:
+            raise ValueError('无法核实检查范围')
+        stamps.append(_single_config(config))
+        definition = digest([argv, stamps])
+        if package and name not in ('check', 'typecheck', 'type-check'):
+            # 自定义脚本名本身不能证明意图。候选只能来自已核实的单条调用，无路径、原文或自定义名称。
+            return Scope('heavy', 'command', '自定义检查待识别', definition, (tool, words[0], words[1]))
+        return Scope('medium', 'check', '单项目类型检查', definition)
+    except (ValueError, OSError, RuntimeError):
+        # 声明 --medium 也不能把真实存在但无法验证的包装脚本降级。
+        return Scope('heavy', base.activity, '范围未知', digest([argv, stamps]))
+
+
+def nested_package(here):
+    return any((p / 'package.json').exists() or (p / 'pnpm-workspace.yaml').exists() for p in here.parents)
+
+def standalone_keys(scope):
+    # 没有 Git 时只接收可验证的只读单项目检查。父项目、共享工具链输出或链接工程不猜测隔离。
+    if scope.source != '单项目类型检查' and not scope.hint:
+        return None
+    here = Path.cwd().resolve()
+    if not (here / 'package.json').is_file() or nested_package(here):
+        return None
+    try:
+        obj, _ = _config('package.json')
+        if any(k in obj for k in ('workspaces', 'repository')) or (here / 'pnpm-workspace.yaml').exists():
+            return None
+        # 同名副本保守视为同一项目；只有临时目录名，没有项目声明时保持串行。
+        name = obj.get('name')
+        if not isinstance(name, str) or not re.fullmatch(r'(?:@[\w.-]+/)?[\w.-]+', name):
+            return None
+        return [digest(['directory', os.path.normcase(str(here))]), digest(['package', name.lower()])]
+    except (ValueError, OSError, RuntimeError):
+        return None

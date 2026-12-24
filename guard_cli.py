@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_guard import NOTICE, Ticket, check, identity, inherited_slot, job_name, pair_request, status, win
+import guard_scope as scope
 
 
 def cap_job(ticket_id):
@@ -375,19 +376,45 @@ def activity(argv, group):
     return 'command'
 
 
-def project_keys(argv):
+def identify(argv, medium=False, service=False):
+    category = workload(argv, medium, service)
+    return scope.inspect(argv, category, activity(argv, category))
+
+
+def dotnet_target(argv):
+    # 通用目录中运行的 .NET 工具可能显式指向另一个仓库，不能把目录标签当成实际项目。
+    if Path(argv[0]).stem.lower() != 'dotnet' or argv[1:2] not in (['test'], ['build'], ['run']):
+        return None
+    files = [x.removeprefix('--project=') for x in argv[2:] if x.lower().endswith(('.csproj', '.fsproj', '.vbproj'))]
+    if len(files) == 1 and (argv[1] != 'run' or argv[2:4] == ['--project', files[0]]):
+        path = Path(files[0])
+        if path.is_file():
+            return path.resolve()
+    return None
+
+
+def project_dir(argv):
+    target = dotnet_target(argv)
+    return target.parent if target else Path.cwd()
+
+
+def project_keys(argv, evidence=None):
     # 不记录项目路径或仓库地址。工作树的公共目录相同；另一个副本尽量按同源合并。
     if any(os.getenv(key) for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR')):
         return None
-    top = next((p for p in (Path.cwd(), *Path.cwd().parents) if (p / '.git').exists()), None)
+    cwd = project_dir(argv)
+    top = next((p for p in (cwd, *cwd.parents) if (p / '.git').exists()), None)
     if top is None:
-        return None
+        if (os.path.dirname(argv[0]) and Path(argv[0]).suffix.lower() != '.exe'
+                and not Path(argv[0]).resolve().is_relative_to(cwd.resolve())):
+            return None
+        return scope.standalone_keys(evidence) if evidence else None
     if any(x in ('-C','-f','-S','--cwd','--dir','--project-dir','--manifest-path','--prefix','--chdir')
            or (x == '-p' and (Path(argv[0]).stem.lower() in ('gradle','gradlew','pnpm') or gradle_main(argv)))
            or x.startswith(('-C','--cwd=', '--dir=', '--project-dir=', '--prefix=', '--manifest-path=', '--chdir='))
            for x in argv[1:]):
         return None
-    git = [resolve('git'), '--no-optional-locks']
+    git = [resolve('git'), '--no-optional-locks', '-C', str(cwd)]
     root = subprocess.check_output([*git, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
                                    timeout=6, stderr=subprocess.DEVNULL).decode().strip()
     # 明显跨出当前仓库的脚本或目标不能算作当前项目。
@@ -396,9 +423,14 @@ def project_keys(argv):
         # 解释器和工具链可以来自外部；仓库外的入口脚本不能借用当前项目身份。
         if Path(argv[0]).suffix.lower() != '.exe':
             return None
-    for value in argv[1:]:
-        if (Path(value).is_absolute() or '..' in Path(value).parts) and not Path(value).resolve().is_relative_to(top):
+    for arg in argv[1:]:
+        value = arg.split('=', 1)[-1] if arg.startswith('-') else arg
+        if re.match(r'(?i)^(?:[-/]p:|--property:|--output(?:=|$)|--(?:outdir|artifacts-path|results-directory|test-data|port)(?:=|$)|-o$|@)', arg):
             return None
+        path = Path(value)
+        if path.is_absolute() or '..' in path.parts or '/' in value or '\\' in value:
+            if not path.resolve().is_relative_to(top):
+                return None
     origin = subprocess.run([*git, 'config', '--get', 'remote.origin.url'], timeout=6, capture_output=True)
     if origin.returncode not in (0, 1):
         return None
@@ -410,12 +442,12 @@ def project_keys(argv):
     return [hashlib.sha256(key.encode()).hexdigest() for key in keys]
 
 
-def workspace():
+def workspace(here=None):
     # 仅检查已有仓库，不执行项目脚本，不把路径、分支名或提交信息写入队列。
-    here = Path.cwd()
+    here = here or Path.cwd()
     git = None
     if any((p / '.git').exists() for p in (here, *here.parents)):
-        cmd = [resolve('git'), '--no-optional-locks']
+        cmd = [resolve('git'), '--no-optional-locks', '-C', str(here)]
         git = subprocess.run([*cmd, 'rev-parse', '--verify', '--quiet', 'HEAD'],
                              timeout=6, capture_output=True)
         if git.returncode == 1:  # 新建仓库尚无首个提交。
@@ -427,11 +459,20 @@ def workspace():
     return here.stat(), git
 
 
+def target_state(argv):
+    target = dotnet_target(argv)
+    if target is not None:
+        stat = target.stat()
+        directory, head = workspace(target.parent)
+        return target, directory.st_ino, head, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
 def run(argv, medium=False, service=False):
-    group = workload(argv, medium, service)
+    evidence = identify(argv, medium, service)
+    group = evidence.category
     if medium and group == 'heavy':
         print('[agent-guard] 范围较大或无法确认，按大任务排队；局部检查请直接指定测试器和目标。',
               file=sys.stderr, flush=True)
+    requested_medium = medium
     medium = group != 'heavy'
     kind, args, env = plan(argv, os.environ)
     args[0] = resolve(args[0])
@@ -446,16 +487,19 @@ def run(argv, medium=False, service=False):
     # 只接受下单时的程序，排队期间被替换后需重新核对再发起。
     executable = Path(args[0]).stat()
     directory, head = workspace()
-    project = project_keys(argv)
-    ticket = Ticket('medium:' + kind if medium else kind, project=project,
-                    activity=activity(argv, group), service=group == 'service', requester=requester(parent=True) if project else None)
+    target = target_state(argv)
+    project = project_keys(argv, evidence)
+    ticket = Ticket('medium:' + kind if medium else kind, project=project, activity=evidence.activity,
+                    service=group == 'service', requester=requester(parent=True) if project else None)
+    ticket.source = evidence.source
     child = job = None
     try:
         wait_for_turn(ticket, parent)
         current = Path(args[0]).stat()
         latest, current_head = workspace()
-        if not os.path.samestat(directory, latest) or head != current_head or project_keys(argv) != project:
-            raise ValueError('排队期间工作目录、分支或 HEAD 已变化，核实后重新申请')
+        if (not os.path.samestat(directory, latest) or head != current_head or target_state(argv) != target
+                or identify(argv, requested_medium, service) != evidence or project_keys(argv, evidence) != project):
+            raise ValueError('排队期间工作目录、分支、HEAD 或任务定义已变化，核实后重新申请')
         if (not os.path.samestat(executable, current) or current.st_mtime_ns != executable.st_mtime_ns
                 or current.st_size != executable.st_size or identity(parent[0]) != parent):
             raise ValueError('排队期间发起进程或执行入口已变化，核实任务后再运行')
@@ -486,8 +530,8 @@ def main(args):
         rest = args[2:] if flags in (['--medium'], ['--service']) else args[1:]
         if rest[:1] != ['--']:
             raise ValueError('请用 -- 分隔程序和参数')
-        group = workload(rest[1:], flags == ['--medium'], flags == ['--service'])
-        print(json.dumps(dict(category=group, activity=activity(rest[1:], group))))
+        evidence = identify(rest[1:], flags == ['--medium'], flags == ['--service'])
+        print(json.dumps(dict(category=evidence.category, activity=evidence.activity)))
         return 0
     if args in (['status'], ['status', '--panel']):
         print(json.dumps(status(panel=len(args) > 1), ensure_ascii=False))

@@ -427,6 +427,7 @@ class Ticket:
     def __init__(self, kind, owner=None, path=DB, *, project=None, service=False, requester=None,
                  activity=None):
         self.activity = activity
+        self.source = None
         self.project = project
         self.service = service
         self.requester = requester
@@ -451,7 +452,7 @@ class Ticket:
                 queue.append(dict(id=self.id, kind=self.kind, owner=self.owner,
                                   owners=[identity(os.getpid())], since=self.started, running=False,
                                   frontAt=None,
-                                  project=self.project, service=self.service, requester=self.requester,
+                                  project=self.project, service=self.service, requester=self.requester, source=self.source,
                                   activity=self.activity))
             head = head_waiter(state)
             if head and head['frontAt'] is None:
@@ -509,6 +510,7 @@ def status(path=DB, *, panel=False):
         head = head_waiter(state)
         gate, low, high = first_gate(state)
         tasks = [dict(kind=q['kind'], owner=q['owner'], category=category(q), activity=q.get('activity'),
+                      scope=q.get('source'), projectKnown=bool(q.get('project')),
                       waitReason='' if q['running'] else waiting_reason(state, q, recent),
                       state='running' if q['running'] else 'queued',
                       waitSeconds=max(0, int(q.get('runAt', now) - q['since'])),
