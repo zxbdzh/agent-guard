@@ -95,8 +95,20 @@ def intent(tool, call):
 
 
 def script_hint(tool, args, base):
-    if tool in ('pwsh', 'powershell') and args and args[0].lower() == '-file':
-        args = args[1:]
+    # 只越过不改变脚本入口的解释器选项。内联命令、模块和脚本参数仍不展开。
+    if tool in ('python', 'python3', 'py'):
+        while args:
+            if args[0] in ('-B', '-u', '-Xutf8'):
+                args = args[1:]
+            elif args[:2] == ['-X', 'utf8']:
+                args = args[2:]
+            else:
+                break
+    if tool in ('pwsh', 'powershell'):
+        while args and args[0].lower() in ('-nologo', '-noprofile', '-noninteractive'):
+            args = args[1:]
+        if args and args[0].lower() == '-file':
+            args = args[1:]
     if (len(args) != 1 or Path(args[0]).anchor or '..' in Path(args[0]).parts or ':' in args[0]
             or Path(args[0]).suffix.lower() not in SCRIPTS[tool]):
         return base
@@ -155,6 +167,12 @@ def inspect(argv, category, activity):
                              digest([argv, stamps]), (tool, *words))
         else:
             words = [tool, *args]
+        # 仅归一化不改变目标的参数顺序和显示选项。保留未知参数，让下方的精确匹配拒绝它们。
+        if package and words[:1] in (['tsc'], ['vue-tsc']):
+            if words[-2:] == ['--pretty', 'false']:
+                words = words[:-2]
+            if len(words) == 4 and words[1] in ('--project', '-p') and words[3] == '--noEmit':
+                words = [words[0], '--noEmit', words[1], words[2]]
         if len(words) == 3 and words[:2] == ['svelte-check', '--tsconfig']:
             config = words[2]
         elif (len(words) in (2, 4) and words[0] in ('tsc', 'vue-tsc') and words[1] == '--noEmit'
@@ -162,7 +180,11 @@ def inspect(argv, category, activity):
             config = words[3] if len(words) == 4 else 'tsconfig.json'
         else:
             raise ValueError('无法核实检查范围')
-        stamps.append(_single_config(config))
+        try:
+            stamps.append(_single_config(config))
+        except (ValueError, OSError, RuntimeError):
+            # 能认出检查用途，不代表插件、增量产物和跨目录引用都可隔离。
+            return Scope('heavy', 'check', '范围未知', digest([argv, stamps]))
         definition = digest([argv, stamps])
         if package and name not in ('check', 'typecheck', 'type-check'):
             # 自定义脚本名本身不能证明意图。候选只能来自已核实的单条调用，无路径、原文或自定义名称。

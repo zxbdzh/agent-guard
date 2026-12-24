@@ -386,6 +386,20 @@ class Admission(unittest.TestCase):
         self.assertNotIn('pairWith', queued)
         self.assertTrue(b.poll())
 
+    def test_script_interpreter_options_stay_local(self):
+        with chdir(self.db.parent):
+            Path('private.py').write_text('from zipfile import ZipFile')
+            Path('private.ps1').write_text('Compress-Archive private.zip')
+            for command in ('python -B -X utf8 private.py', 'py -Xutf8 -u private.py',
+                            'pwsh -NoLogo -NoProfile -NonInteractive -File private.ps1'):
+                entry = cli.identify(command.split())
+                self.assertEqual((entry.category, entry.activity), ('heavy', 'package'))
+                self.assertEqual(entry.hint, (command.split()[0], 'archive', 'zip'))
+                self.assertFalse(cli.scope.standalone_keys(entry))
+            for command in ('python -B -c private.py', 'python -X utf8 -m private.py',
+                            'pwsh -NoProfile -Command private.ps1', 'python -B private.py extra'):
+                self.assertFalse(cli.identify(command.split()).hint)
+
     def test_script_signals_are_bounded_and_cannot_authorize_a_release(self):
         with chdir(self.db.parent):
             script = Path('private.mjs')
@@ -525,6 +539,28 @@ class Admission(unittest.TestCase):
             self.assertEqual((row['category'], row['scope']), ('heavy', '范围未知'))
             b.close()
         a.close()
+
+    def test_custom_check_normalizes_display_flags_without_sending_config_names(self):
+        with chdir(self.db.parent):
+            Path('private.json').write_text('{}')
+            def identify(body):
+                Path('package.json').write_text(json.dumps({'scripts': {'audit-local': body}}))
+                return cli.identify(['pnpm', 'run', 'audit-local'])
+            for tool in ('tsc', 'vue-tsc'):
+                first = identify(f'{tool} -p private.json --noEmit --pretty false')
+                other = identify(f'{tool} --noEmit --project private.json')
+                self.assertEqual(first.hint, ('pnpm', tool, '--noEmit'))
+                self.assertEqual(first.hint, other.hint)
+                self.assertNotEqual(first.definition, other.definition)
+            for body in ('tsc --project ../private.json --noEmit', 'tsc --noEmit -b --pretty false',
+                         'tsc -p private.json --noEmit --watch', 'tsc -p private.json --noEmit false',
+                         'tsc --pretty false', 'tsc --noEmit --pretty false && vite build'):
+                check = identify(body)
+                self.assertEqual((check.category, check.hint), ('heavy', ()), body)
+            Path('private.json').write_text('{"references":[]}')
+            unproven = identify('tsc --project private.json --noEmit')
+            self.assertEqual((unproven.activity, unproven.category, unproven.source, unproven.hint),
+                             ('check', 'heavy', '范围未知', ()))
 
     def test_single_config_checks_need_evidence_not_a_script_label(self):
         command = ['npm.cmd', 'run', 'check']
