@@ -24,7 +24,9 @@ class Admission(unittest.TestCase):
                                 {'0': [self.t*(100-self.disk), self.t*100]}))
 
     def ticket(self, name, kind='medium:go'):
-        return g.Ticket(kind, path=self.db, project=[name] if name else None, requester=self.sender)
+        item = g.Ticket(kind, path=self.db, project=[name] if name else None, requester=self.sender)
+        item.source = '命令范围'
+        return item
 
     def advance(self, item, until):
         while self.t < until:
@@ -255,7 +257,7 @@ class Admission(unittest.TestCase):
         with g.transaction(self.db) as s:
             self.assertFalse(any(q.get('yielded') for q in s['queue']))
             for changes in (dict(project=None), dict(kind='avd'), dict(yielded=True),
-                            dict(kind='medium:go'), dict(service=True), dict(source='范围未知')):
+                            dict(kind='medium:go'), dict(service=True), dict(source=None), dict(source='范围未知')):
                 queue = [x.copy() for x in s['queue']]
                 queue[2].update(changes)
                 # C 自身是合格中量时应选 C；无论哪种情况都不能跳过 C 直接选 D。
@@ -509,6 +511,25 @@ class Admission(unittest.TestCase):
                   patch('guard_cli.subprocess.Popen') as spawn, self.assertRaisesRegex(ValueError, '任务定义')):
                 cli.run(['npm', 'run', 'check'])
             spawn.assert_not_called()
+
+    def test_service_and_unverified_legacy_entries_keep_their_turn_without_pairing(self):
+        for service, running in [(True, True), (True, False), (False, True), (False, False)]:
+            with self.subTest(service=service, running=running):
+                a, b = self.ticket('A'), self.ticket('B')
+                blocked = a if running else b
+                blocked.service = service
+                if not service:  # 升级前没有范围依据的申请
+                    blocked.source = None
+                self.assertIsNotNone(self.advance(a, self.t + 20))
+                self.assertIsNone(self.advance(b, self.t + 40))
+                entry = g.status(self.db)['tasks'][1]
+                self.assertIn('服务' if service else '范围未知', entry['waitReason'])
+                self.assertNotIn('pairWith', entry)
+                with self.assertRaises(ValueError):
+                    g.pair_request('ask', b.id, a.id, self.sender, self.db)
+                a.close()
+                self.assertFalse(b.poll())
+                b.close()
 
     def test_no_overlap_same_repository_unknown_large_or_vm(self):
         a = self.start()

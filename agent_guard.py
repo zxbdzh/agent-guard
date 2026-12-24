@@ -330,6 +330,10 @@ def category(item):
     return 'medium' if item['kind'].startswith('medium:') else 'heavy'
 
 
+def known_scope(item):
+    # 老申请没有范围证据；既不授予第二名额，也不把它算作可让行的已知重任务。
+    return item.get('source') in ('命令范围', '指定包检查', '单项目类型检查', '完整构建或打包', '模型建议，已核实单项目检查')
+
 def conflict(active, item):
     if active.get('soloMedium'):
         return '低内存放行的中量任务须单独运行'
@@ -337,6 +341,8 @@ def conflict(active, item):
         return '低内存放行的局部测试须单独运行'
     if 'exclusive' in (category(active), category(item)):
         return '虚拟机启动期间单独运行'
+    if 'service' in (category(active), category(item)):
+        return '服务启动期间单独运行'
     if not active.get('project'):
         return '运行项和本项归属不明，单独运行' if not item.get('project') else '运行项归属不明，单独运行'
     if not item.get('project'):
@@ -344,7 +350,7 @@ def conflict(active, item):
     if set(active['project']).intersection(item['project']):
         return '同一项目不能同时跑'
     for q, name in ((active, '运行项'), (item, '本项')):
-        if q.get('source') in ('范围未知', '自定义检查待识别'):
+        if not known_scope(q):
             return name + '范围未知，单独运行'
     if category(active) == category(item) == 'heavy':
         return '已有一个大任务在跑'
@@ -367,8 +373,7 @@ def candidate(queue):
                 break
             if category(item) == 'medium' and not conflict(active, item):
                 return item, waiting[:index]
-            if (category(item) != 'heavy' or item.get('source') in ('范围未知', '自定义检查待识别')
-                    or not conflict(active, item)):
+            if category(item) != 'heavy' or not known_scope(item) or not conflict(active, item):
                 break
     return first, []
 
