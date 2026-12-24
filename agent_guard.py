@@ -332,7 +332,8 @@ def category(item):
 
 def known_scope(item):
     # 老申请没有范围证据；既不授予第二名额，也不把它算作可让行的已知重任务。
-    return item.get('source') in ('命令范围', '指定包检查', '单项目类型检查', '完整构建或打包', '模型建议，已核实单项目检查')
+    return item.get('source') in ('命令范围', '指定包检查', '单项目类型检查', '完整构建或打包',
+                                   '模型建议，已核实单项目检查', '模型建议，已核实构建入口')
 
 def conflict(active, item):
     if active.get('soloMedium'):
@@ -379,17 +380,30 @@ def candidate(queue):
 
 
 def review_peer(queue, item):
-    # 只试算这一项变成中量后的顺位。不能解除的项目冲突、独占或前序阻挡不值得询问。
-    if not item.get('project') or item.get('peer') or item.get('running'):
+    # 只在一项运行、另一项确实排队时复核，绑定这对申请，绝不沿用到下一对。
+    if not item.get('project') or item.get('peer') or category(item) != 'heavy':
         return None
-    active = next((q for q in queue if q['running']), None)
-    if not active:
+    running = [q for q in queue if q['running']]
+    if len(running) != 1 or category(running[0]) in ('exclusive', 'service'):
         return None
+    active = running[0]
+    if item is active:
+        peer = next((q for q in queue if not q['running']), None)
+    else:
+        peer = active
+    if (not peer or not peer.get('project') or peer.get('peer') or category(peer) in ('exclusive', 'service')
+            or set(item['project']).intersection(peer['project'])):
+        return None
+    # 多步脚本只能补用途，无法证明隔离。只在队首阻塞时问一次。
+    if item.get('source') == '脚本用途待核实':
+        return peer['id'] if item is active or queue[1] is item else None
+    if item is active and peer.get('source') in ('自定义检查待识别', '自定义构建待识别'):
+        return peer['id']  # 双方都在等待识别时，先让运行项提供证据。
     probe = dict(item, kind='medium:build', source='单项目类型检查')
-    if conflict(active, probe):
-        return None
     chosen, _ = candidate([probe if q is item else q for q in queue])
-    return active['id'] if chosen is probe else None
+    if item is active:
+        return peer['id'] if chosen is peer and not conflict(probe, peer) else None
+    return active['id'] if chosen is probe and not conflict(active, probe) else None
 
 def pair_seconds(state):
     samples = state.get('samples')
@@ -505,6 +519,36 @@ class Ticket:
             self.review.start(self.review_peer)
         return why
 
+    def _review(self, queue, item, verdict):
+        if verdict is None:
+            return review_peer(queue, item) if not self.review.peer else None
+        if not verdict or review_peer(queue, item) != self.review.peer:
+            item['source'] = '范围未知'
+        elif self.review.candidate == 'single-check':
+            item.update(kind='medium:' + self.kind, activity='check', source='模型建议，已核实单项目检查')
+        elif self.source == '自定义构建待识别':
+            item['source'] = '模型建议，已核实构建入口'
+        else:
+            item['source'] = '模型建议，范围未核实'
+
+    def review_running(self):
+        # 只有启动器持有原始证据。状态查询、旧申请和其他会话都不能代它发起识别。
+        if not self.admitted or not self.review or self.review.finished:
+            return
+        try:
+            verdict = self.review.result()
+            if self.review.peer and verdict is None:
+                return
+            with transaction(self.path) as state:
+                queue = state['queue']
+                item = next((q for q in queue if q['id'] == self.id and q['running']), None)
+                if not item:
+                    return
+                peer = self._review(queue, item, verdict)
+            self.review.start(peer)
+        except (OSError, sqlite3.Error):
+            pass  # 识别失败不能打断已运行的进程或释放名额。
+
     def _poll(self, verdict):
         # 性能计数器首次加载较慢，在进入 SQLite 写锁之前采集；墙上时间只用于识别并发乱序，不参与阈值判断。
         raw = sample()
@@ -524,13 +568,8 @@ class Ticket:
                 head['frontAt'] = max(head['since'], point[0])
             observe(state, point)
             item = next(q for q in queue if q['id'] == self.id)
-            if self.review and self.review.finished and verdict is not None:
-                if verdict and review_peer(queue, item) == self.review.peer:
-                    item.update(kind='medium:' + self.kind, activity='check', source='模型建议，已核实单项目检查')
-                else:
-                    item['source'] = '范围未知'
-            elif self.review and not self.review.peer:
-                self.review_peer = review_peer(queue, item)
+            if self.review:
+                self.review_peer = self._review(queue, item, verdict)
             reason = waiting_reason(state, item)
             if reason:
                 first = queue[0]

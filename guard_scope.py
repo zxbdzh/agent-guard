@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 from typing import NamedTuple
 import threading
 import time
@@ -28,7 +29,7 @@ def _unique(pairs):
     return obj
 
 
-def _config(name):
+def _read(name):
     here = Path.cwd().resolve()
     path = (here / name).resolve(strict=True)
     if not path.is_relative_to(here) or not path.is_file():
@@ -37,10 +38,15 @@ def _config(name):
         raw = stream.read(131073)
     if len(raw) > 131072:
         raise ValueError('超出单项配置识别范围')
-    obj = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_unique)
+    return raw.decode('utf-8-sig'), hashlib.sha256(raw).hexdigest()
+
+
+def _config(name):
+    content, stamp = _read(name)
+    obj = json.loads(content, object_pairs_hook=_unique)
     if not isinstance(obj, dict):
         raise ValueError('非项目配置')
-    return obj, hashlib.sha256(raw).hexdigest()
+    return obj, stamp
 
 
 def _single_config(name):
@@ -61,6 +67,48 @@ def _single_config(name):
     return stamp
 
 
+MANAGERS = ('npm', 'pnpm', 'yarn', 'bun')
+SCRIPTS = {'node': ('.js', '.cjs', '.mjs'), 'python': ('.py',), 'python3': ('.py',),
+           'py': ('.py',), 'pwsh': ('.ps1',), 'powershell': ('.ps1',)}
+# 仅发送固定词表。完整脚本即便匹配也只有用途线索，不能据此证明工作范围。
+CHECKS = {('svelte-check', '--tsconfig'), ('tsc', '--noEmit'), ('vue-tsc', '--noEmit')}
+BUILDS = {('vite', 'build'), ('tsc', '-b'), ('go', 'build'), ('cargo', 'build'),
+          ('next', 'build'), ('webpack', 'build')}
+PACKS = {('electron-builder', flag) for flag in ('--win', '--mac', '--linux', '--dir')}
+SIGNALS = {
+    ('archive', 'zip'): ('package', r'\b(?:Compress-Archive|ZipFile|make_archive|zipSync)\b'),
+    ('compiler', 'build'): ('build', r"""\b(?:(?:go|cargo|vite|next|dotnet)(?:[.]exe)?(?:['"]\s*,\s*\[?['" ]{1,8}|\s+)build\b|(?:esbuild|vite)\.build\()"""),
+    ('server', 'watch'): ('dev', r'\b(?:createServer|watchFiles|serve_forever)\s*\('),
+}
+
+
+def intent(tool, call):
+    if tool in MANAGERS:
+        if call in CHECKS:
+            return 'single-check'
+        if call in BUILDS:
+            return 'build'
+        if call in PACKS:
+            return 'package'
+    if tool in SCRIPTS and call in SIGNALS:
+        return SIGNALS[call][0]
+
+
+def script_hint(tool, args, base):
+    if tool in ('pwsh', 'powershell') and args and args[0].lower() == '-file':
+        args = args[1:]
+    if (len(args) != 1 or Path(args[0]).anchor or '..' in Path(args[0]).parts or ':' in args[0]
+            or Path(args[0]).suffix.lower() not in SCRIPTS[tool]):
+        return base
+    try:
+        content, stamp = _read(args[0])
+    except (OSError, ValueError, RuntimeError):
+        return base
+    for call, (purpose, pattern) in SIGNALS.items():
+        if re.search(pattern, content, re.I):
+            return Scope('heavy', purpose, '脚本用途待核实', digest([base.definition, stamp]), (tool, *call))
+    return base
+
 def inspect(argv, category, activity):
     """普通命令沿用 CLI 判定；只把能独立核对的包装命令作为单项目检查。"""
     tool = Path(argv[0]).stem.lower()
@@ -71,7 +119,9 @@ def inspect(argv, category, activity):
     base = Scope(category, activity, source, digest(argv))
     if category == 'service':
         return base
-    manager = tool in ('npm', 'pnpm', 'yarn', 'bun')
+    if tool in SCRIPTS and category == 'heavy' and activity == 'command':
+        return script_hint(tool, args, base)
+    manager = tool in MANAGERS
     # 简写也会执行项目脚本，不能比 run 入口少检查一次前后置任务。
     if manager and args and args[0].lower() in ('test', 'lint', 'check', 'typecheck', 'type-check'):
         args = ['run', *args]
@@ -99,6 +149,10 @@ def inspect(argv, category, activity):
             if not isinstance(script, str) or not re.fullmatch(r'[a-zA-Z0-9_. /-]{1,256}', script):
                 raise ValueError('非单条静态调用')
             words = script.split()
+            purpose = intent(tool, tuple(words))
+            if purpose in ('build', 'package'):
+                return Scope('heavy', purpose, '自定义构建待识别',
+                             digest([argv, stamps]), (tool, *words))
         else:
             words = [tool, *args]
         if len(words) == 3 and words[:2] == ['svelte-check', '--tsconfig']:
@@ -124,7 +178,7 @@ def nested_package(here):
 
 def standalone_keys(scope):
     # 没有 Git 时只接收可验证的只读单项目检查。父项目、共享工具链输出或链接工程不猜测隔离。
-    if scope.source != '单项目类型检查' and not scope.hint:
+    if scope.source not in ('单项目类型检查', '自定义检查待识别'):
         return None
     here = Path.cwd().resolve()
     if not (here / 'package.json').is_file() or nested_package(here):
@@ -158,18 +212,23 @@ class Review:
         self.evidence, self.verify, self.suggest = evidence, verify, suggest
         self.peer = self.reply = None
         self.finished = False
+        tool, *call = evidence.hint
+        self.candidate = intent(tool, tuple(call))
 
     def start(self, peer):
         if not peer or self.peer:
             return
         self.peer, self.deadline = peer, time.monotonic() + 5
         tool, checker, option = self.evidence.hint
-        summary = dict(tool=tool, invocation=[checker, option], targets=1, candidates=['single-check', 'unknown'])
+        if not self.candidate:
+            self.finished = True
+            return
+        summary = dict(tool=tool, invocation=[checker, option], targets=1, candidates=[self.candidate, 'unknown'])
 
         def ask():
             try:
                 result = self.suggest(summary, 5)
-                accepted = result == {'candidate': 'single-check'}
+                accepted = bool(self.candidate) and result == {'candidate': self.candidate}
             except Exception:
                 # 不把网关异常原文带进队列或终端。
                 accepted = False
@@ -190,4 +249,7 @@ class Review:
         if not reply or reply[0] > self.deadline or not reply[1]:
             return False
         # 只凭识别结果不能降级；用实际目标重新读取本地配置和归属。
-        return self.verify()
+        try:
+            return self.verify()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            return False

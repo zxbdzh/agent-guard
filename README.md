@@ -178,7 +178,7 @@ Every entry point shares `state/guard.db` under the repo directory. It stores th
 
 `state/guard.usage.db` keeps the last 20 observations per project and task definition within 14 days. An estimate requires at least five valid observations for each task. It uses the largest sampled process-tree working sets, discounting memory already in use by the active task. Sampling can miss short peaks and count shared pages more than once. Insufficient data yields no estimate. The 18 GiB threshold does not change.
 
-No model service is included and no data is sent by default. An optional local adapter can suggest a classification only when a custom check could affect scheduling. It gets one attempt per request with a five-second timeout. The scheduler rechecks local evidence and never waits for a model to start a task in turn. A model cannot approve parallel execution.
+No model service is included and no data is sent by default. During a queue conflict an optional local adapter can review a waiting or running task once, with a five-second timeout. It receives fixed tool and operation names for supported custom checks, builds, packaging and development scripts. Paths, script text and project names stay local. Only a locally verified single-project check can move to the medium category. A script that compresses files or starts a server stays heavy. The scheduler starts the next task in turn without waiting for a reply. A model cannot approve parallel execution.
 
 **Nothing is admitted while the queue database is unavailable; do not clear it by hand.**
 

@@ -59,7 +59,8 @@ def record(path, key, peak, duration, good, now):
 
 
 def measure(child, win, job, ticket):
-    if not job or not ticket.profile:
+    measuring = job and ticket.profile
+    if not measuring and not ticket.review:
         return child.wait()
     peak = count = 0
     good = True
@@ -69,15 +70,25 @@ def measure(child, win, job, ticket):
             code = child.wait(timeout=1)
             break
         except subprocess.TimeoutExpired:
+            ticket.review_running()
+            if not measuring:
+                if not ticket.review or ticket.review.finished:
+                    return child.wait()
+                continue
             now = time.monotonic()
             try:
                 value = resident_mib(win, job, os.getpid())
             except (AttributeError, OSError):
-                return child.wait()
+                measuring = False
+                if not ticket.review or ticket.review.finished:
+                    return child.wait()
+                continue
             good = good and bool(value) and now - last <= 3
             peak = max(peak, value or 0)
             count += 1
             last = now
+    if not measuring:
+        return code
     try:
         end = time.monotonic()
         # 退出失败、测量断档、仍有子进程或过短均只记质量，不进入估值。

@@ -501,6 +501,7 @@ def run(argv, medium=False, service=False):
     if evidence.hint and project:
         def verify():
             return (identify(argv, requested_medium, service) == evidence and project_keys(argv, evidence) == project
+                    and os.path.samestat(directory, Path.cwd().stat()) and target_state(argv) == target
                     and workspace()[1] == head)
         ticket.review = scope.Review(evidence, verify)
     child = job = None

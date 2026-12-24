@@ -347,6 +347,105 @@ class Admission(unittest.TestCase):
         item.review = cli.scope.Review(evidence, verify, suggest)
         return item
 
+    def test_running_custom_check_rechecks_when_blocking_the_front(self):
+        from subprocess import TimeoutExpired
+        from unittest.mock import Mock
+        calls = []
+        def suggest(summary, timeout):
+            with g.transaction(self.db) as state:
+                calls.append((summary['candidates'], len(state['queue'])))
+            return {'candidate': 'single-check'}
+        a = self.review_ticket(suggest, project='A')
+        a.poll()
+        self.assertEqual(self.advance(a, 15), 15)
+        a.review_running()
+        self.assertFalse(calls)
+        b = self.ticket('B', 'go')
+        self.assertIn('运行项范围未知', b.poll())
+        child = Mock()
+        def wait(timeout=None):
+            if timeout is None:
+                return 7
+            self.assertFalse(a.review.finished, '识别结束后应停止轮询')
+            raise TimeoutExpired('fixture', timeout)
+        child.wait.side_effect = wait
+        with patch('guard_scope.threading.Thread', side_effect=lambda target, daemon: type('Inline', (), {'start': staticmethod(target)})()):
+            self.assertEqual(cli.guard_usage.measure(child, None, None, a), 7)
+        self.assertEqual(calls, [(['single-check', 'unknown'], 2)])
+        active, queued = g.status(self.db)['tasks']
+        self.assertEqual((active['category'], active['activity']), ('medium', 'check'))
+        self.assertNotIn('pairWith', queued)
+        self.assertTrue(b.poll())
+
+    def test_script_signals_are_bounded_and_cannot_authorize_a_release(self):
+        with chdir(self.db.parent):
+            script = Path('private.mjs')
+            for body, expected in [
+                    ("execFileSync('powershell.exe',['-Command','Compress-Archive -Path private'])", 'package'),
+                    ("execFileSync('go', ['build','private'])", 'build'),
+                    ("const server = await vite.createServer({root:'private'})", 'dev')]:
+                script.write_text(body)
+                argv = ['node', str(script)]
+                evidence = cli.identify(argv)
+                self.assertEqual(evidence.category, 'heavy')
+                self.assertEqual(evidence.activity, expected)
+                self.assertNotIn('private', str(evidence.hint))
+                self.assertIsNone(cli.scope.standalone_keys(evidence))
+                calls = []
+                def suggest(data, timeout):
+                    calls.append(data)
+                    return {'candidate': expected}
+                a = self.ticket('A', 'build')
+                a.source, a.activity = evidence.source, evidence.activity
+                a.review = cli.scope.Review(evidence, lambda: cli.identify(argv) == evidence, suggest)
+                a.poll()
+                self.assertIsNotNone(self.advance(a, self.t + 25))
+                b = self.ticket('B')
+                b.poll()
+                with patch('guard_scope.threading.Thread') as t:
+                    a.review_running()
+                    t.call_args.kwargs['target']()
+                    a.review_running()
+                self.assertEqual(calls[0]['candidates'], [expected, 'unknown'])
+                self.assertNotIn('private', str(calls))
+                row, waiting = g.status(self.db)['tasks']
+                self.assertEqual((row['activity'], row['category']), (expected, 'heavy'))
+                self.assertIn('模型建议', row['scope'])
+                self.assertIn('范围未知', waiting['waitReason'])
+                b.close()
+                a.close()
+            script.write_text('x' * 131073 + body)
+            self.assertFalse(cli.identify(argv).hint)
+            self.assertFalse(cli.identify(['node', '-e', body]).hint)
+            self.assertFalse(cli.identify(['node', '../private.mjs']).hint)
+
+    def test_custom_build_review_does_not_turn_into_a_check_or_take_a_stale_peer(self):
+        with chdir(self.db.parent):
+            manifest = Path('package.json')
+            manifest.write_text('{"scripts":{"custom":"vite build","ship":"electron-builder --win"}}')
+            for name, expected in [('custom', 'build'), ('ship', 'package')]:
+                a = self.start()
+                evidence = cli.identify(['npm', 'run', name])
+                self.assertEqual((evidence.category, evidence.activity), ('heavy', expected))
+                for answer, stale in [(expected, False), ('single-check', False), (expected, True)]:
+                    b = self.ticket('B', 'build')
+                    b.source, b.activity = evidence.source, evidence.activity
+                    b.review = cli.scope.Review(evidence, lambda: True, lambda *_: {'candidate':answer})
+                    with patch('guard_scope.threading.Thread') as t:
+                        b.poll()
+                        t.call_args.kwargs['target']()
+                        if stale:
+                            a.close()
+                        b.poll()
+                    row = g.status(self.db)['tasks'][-1]
+                    self.assertEqual(row['category'], 'heavy')
+                    self.assertEqual(g.known_scope({'source': row['scope']}), answer == expected and not stale)
+                    b.close()
+                self.t = 0
+                with g.transaction(self.db) as state:
+                    state.clear()
+                    state.update(queue=[])
+
     def test_model_rechecks_without_queue_lock_cannot_grant_or_leak(self):
         self.free = 15
         a = self.start()
