@@ -18,6 +18,7 @@ from agent_guard import NOTICE, Ticket, check, identity, inherited_slot, job_nam
 import guard_scope as scope
 import guard_usage
 import guard_mygo
+import guard_watch
 
 def cap_job(ticket_id):
     # 只把本次启动器和它新建的进程树放进 Windows 作业，不修改终端、Agent 或全机环境。
@@ -263,17 +264,14 @@ def workload(argv, medium, service):
             raise ValueError('完整构建或打包不能作为常驻服务')
         return 'heavy'
     start = args[0] if args else ''
-    if tool in ('npm','yarn','pnpm','bun') and start == 'run':
+    if tool in scope.MANAGERS and start in ('run', 'run-script'):
         start = args[1] if len(args) > 1 else ''
-    package = tool in ('npm','yarn','pnpm','bun')
+    package = tool in scope.MANAGERS
     if tool in ('pnpm','npm','yarn','npx'):
         inner = args[2:] if args[:2] == ['exec','--'] else args[1:] if start == 'exec' else args
         if inner and inner[0] in ('vitest', 'jest', 'vite', 'tsc', 'vue-tsc') and (tool != 'npm' or start == 'exec'):
             return workload(inner, medium, service)
-    server = ((package and start in ('dev','serve','watch','preview','start'))
-              or (tool in ('next','nuxt') and start in ('dev','start','preview'))
-              or (tool in ('python','python3','py') and args[:2] == ['-m','http.server'])
-              or (tool == 'vite' and (start in ('', 'dev', 'serve', 'preview') or start.startswith('-'))))
+    server = (package and start in scope.SERVER_NAMES) or scope.builtin_server(tool, args)
     if service or (server and (medium or not package)):
         if not server and not (start in ('dev','serve','watch','preview') or '--watch' in args):
             raise ValueError('未识别出常驻服务入口，按普通任务执行')
@@ -343,12 +341,12 @@ def workload(argv, medium, service):
             return 'medium'
         return 'heavy'
     # 只看测试器自己的参数，分隔符后给测试程序的 -p 不代表选中了 Cargo 包。
-    scope = args[:args.index('--')] if '--' in args else args
-    go_package = tool == 'go' and start in ('test', 'vet') and any(a == '.' or a.startswith('./') for a in scope)
-    cargo_targets = [a for i,a in enumerate(scope) if (a.startswith('--package=') or
-                     (i and scope[i-1] in ('-p','--package','--test') and not a.startswith('-')))]
+    target_args = args[:args.index('--')] if '--' in args else args
+    go_package = tool == 'go' and start in ('test', 'vet') and any(a == '.' or a.startswith('./') for a in target_args)
+    cargo_targets = [a for i,a in enumerate(target_args) if (a.startswith('--package=') or
+                     (i and target_args[i-1] in ('-p','--package','--test') and not a.startswith('-')))]
     cargo_scoped = tool == 'cargo' and start in ('test','check','clippy') and bool(cargo_targets)
-    single_test = (go_package and len(scope) == 2) or (cargo_scoped and len(cargo_targets) == 1)
+    single_test = (go_package and len(target_args) == 2) or (cargo_scoped and len(cargo_targets) == 1)
     # 未知脚本仅凭 --medium 不能获得并发资格；明确的局部子命令才接受范围补充。
     limited = (go_package or cargo_scoped
                or (tool in ('gradle', 'gradlew') and any(re.search(r'(^|:)(test|check|compile|lint)', a) for a in args))
@@ -383,6 +381,21 @@ def activity(argv, group):
 
 
 def identify(argv, medium=False, service=False):
+    tool = Path(argv[0]).stem.lower() if argv else ''
+    if service and tool in scope.MANAGERS:
+        # 和 --medium 共用脚本核对，另允许名称自定义、有就绪信号的单步脚本。
+        group = workload(argv, True, False)
+        entry = scope.inspect(argv, group, activity(argv, group))
+        if entry.category != 'service' and not entry.readiness:
+            raise ValueError('未核实常驻服务，按普通任务执行')
+        return entry
+    if service and tool in scope.SCRIPTS:
+        normal = workload(argv, False, False)
+        entry = scope.inspect(argv, normal, activity(argv, normal))
+        if entry.readiness:
+            return entry
+        if entry.activity in ('build', 'package') or any(arg.lower() == '--watch' for arg in argv):
+            raise ValueError('未核实监听脚本，按普通任务执行')
     category = workload(argv, medium, service)
     return scope.inspect(argv, category, activity(argv, category))
 
@@ -475,7 +488,7 @@ def target_state(argv):
 def run(argv, medium=False, service=False):
     evidence = identify(argv, medium, service)
     group = evidence.category
-    if medium and group == 'heavy':
+    if medium and group == 'heavy' and not evidence.readiness:
         print('[agent-guard] 范围较大或无法确认，按大任务排队；局部检查请直接指定测试器和目标。',
               file=sys.stderr, flush=True)
     requested_medium = medium
@@ -499,15 +512,16 @@ def run(argv, medium=False, service=False):
                     service=group == 'service', requester=requester(parent=True) if project and evidence.activity != 'dev-build' else None)
     ticket.source = evidence.source
     # 外部守护进程和长期服务无法按单个作业归因；工作区、入口或任务定义改变后不借用旧样本。
-    if (project and group != 'service' and evidence.activity != 'dev-build' and evidence.source != '范围未知'
+    if (project and group != 'service' and evidence.activity not in ('dev-build', 'dev') and evidence.source != '范围未知'
             and kind != 'gradle' and Path(argv[0]).stem.lower() not in ('dotnet', 'msbuild')):
         ticket.profile = scope.digest([project, str(Path.cwd()), evidence.activity, evidence.definition,
                                        executable.st_mtime_ns, str(target)])
+    def verify():
+        return (identify(argv, requested_medium, service) == evidence and project_keys(argv, evidence) == project
+                and os.path.samestat(directory, Path.cwd().stat()) and target_state(argv) == target
+                and workspace()[1] == head)
+
     if evidence.hint and project:
-        def verify():
-            return (identify(argv, requested_medium, service) == evidence and project_keys(argv, evidence) == project
-                    and os.path.samestat(directory, Path.cwd().stat()) and target_state(argv) == target
-                    and workspace()[1] == head)
         ticket.review = scope.Review(evidence, verify)
 
     def reacquire(next_ticket, proc):
@@ -524,7 +538,7 @@ def run(argv, medium=False, service=False):
                 or current.st_size != executable.st_size or identity(parent[0]) != parent):
             raise ValueError('重编译排队期间项目、入口或发起进程变化，请重新启动开发服务')
 
-    child = job = session = None
+    child = job = session = ready_file = None
     try:
         wait_for_turn(ticket, parent)
         current = Path(args[0]).stat()
@@ -544,8 +558,14 @@ def run(argv, medium=False, service=False):
                 print('[agent-guard] 无法核实开发编译入口，保留名额至进程结束', file=sys.stderr)
                 session.cleanup()
                 session = None
+        elif evidence.readiness == 'file':
+            session = tempfile.TemporaryDirectory(prefix='agent-guard-', ignore_cleanup_errors=True)
+            ready_file = Path(session.name) / 'ready'
+            env['AGENT_GUARD_READY_FILE'] = str(ready_file)
         child = subprocess.Popen(args, env=env)
         ticket.track(child.pid)
+        if evidence.readiness:
+            return guard_watch.supervise(child, ticket, job, ready_file, verify)
         if session:
             return guard_mygo.supervise(child, ticket, Path(session.name), reacquire)
         if group == 'service':
@@ -561,7 +581,7 @@ def run(argv, medium=False, service=False):
         if job:
             win.CloseHandle(job)
         # Ctrl+C 时让子进程按自身规则退出，不强杀，不为仍在运行的构建提前释放名额。
-        if child is None or (ticket.admitted and child.poll() is not None):
+        if child is None or ((ticket.admitted or evidence.readiness) and child.poll() is not None):
             ticket.close()
 
 

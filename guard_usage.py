@@ -1,4 +1,4 @@
-"""本机作业工作集的抽样记录，只用于展示；不参与申请、让行或审批。"""
+"""受管进程树的实时工作集和历史试算。历史记录只用于展示。"""
 from contextlib import closing
 import ctypes as c
 import os
@@ -23,15 +23,14 @@ class Counters(c.Structure):
                 ('resident', c.c_size_t), ('rest', c.c_size_t * 6)]
 
 
-def resident_mib(win, job, launcher):
+def job_memory(win, job, launcher):
     pids = ProcessList()
     if (not win.QueryInformationJobObject(job, 3, c.byref(pids), c.sizeof(pids), None)
             or pids.count != pids.assigned or pids.count > len(pids.ids)):
         return None
     total = 0
-    for pid in pids.ids[:pids.count]:
-        if pid == launcher:
-            continue
+    members = frozenset(pids.ids[:pids.count]) - {launcher}
+    for pid in members:
         handle = c.c_void_p(win.OpenProcess(0x1000, False, pid))
         if not handle:
             return None
@@ -45,7 +44,12 @@ def resident_mib(win, job, launcher):
         finally:
             win.CloseHandle(handle)
     # 不去重共享页，保守计入；短命子进程可能漏采，不能当作真实峰值或放行依据。
-    return (total + 2**20 - 1) // 2**20
+    return (total + 2**20 - 1) // 2**20, members
+
+
+def resident_mib(win, job, launcher):
+    sample = job_memory(win, job, launcher)
+    return sample[0] if sample else None
 
 
 def record(path, key, peak, duration, good, now):

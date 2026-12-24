@@ -20,6 +20,7 @@ class Scope(NamedTuple):
     source: str
     definition: str
     hint: tuple = ()
+    readiness: str = ''
 
 
 def _unique(pairs):
@@ -68,6 +69,7 @@ def _single_config(name):
 
 
 MANAGERS = ('npm', 'pnpm', 'yarn', 'bun')
+SERVER_NAMES = ('dev', 'serve', 'watch', 'preview', 'start')
 SCRIPTS = {'node': ('.js', '.cjs', '.mjs'), 'python': ('.py',), 'python3': ('.py',),
            'py': ('.py',), 'pwsh': ('.ps1',), 'powershell': ('.ps1',)}
 # 仅发送固定词表。完整脚本即便匹配也只有用途线索，不能据此证明工作范围。
@@ -78,8 +80,17 @@ PACKS = {('electron-builder', flag) for flag in ('--win', '--mac', '--linux', '-
 SIGNALS = {
     ('archive', 'zip'): ('package', r'\b(?:Compress-Archive|ZipFile|make_archive|zipSync)\b'),
     ('compiler', 'build'): ('build', r"""\b(?:(?:go|cargo|vite|next|dotnet)(?:[.]exe)?(?:['"]\s*,\s*\[?['" ]{1,8}|\s+)build\b|(?:esbuild|vite)\.build\()"""),
-    ('server', 'watch'): ('dev', r'\b(?:createServer|watchFiles|serve_forever)\s*\('),
+    ('server', 'watch'): ('dev', r'\b(?:createServer|serve_forever|(?:Threading)?HTTPServer|uvicorn\.run|listen|'
+                                r'watchFiles|(?:fs|chokidar|watchfiles)\.watch)\s*\(|\bAGENT_GUARD_READY_FILE\b'),
 }
+
+
+def builtin_server(tool, args):
+    start = args[0] if args else ''
+    return ((tool in ('next', 'nuxt') and start in ('dev', 'start', 'preview'))
+            or (tool in ('python', 'python3', 'py') and args[:2] == ['-m', 'http.server'])
+            or (tool == 'vite' and 'build' not in args and
+                (start in ('', 'dev', 'serve', 'preview') or start.startswith('-'))))
 
 
 def intent(tool, call):
@@ -104,6 +115,11 @@ def script_hint(tool, args, base):
                 args = args[2:]
             else:
                 break
+    if tool == 'node' and args[:1] == ['--watch']:
+        args = args[1:]
+    # 只接受明确的监听参数，不能靠附加 --watch 把多步脚本改成服务。
+    if len(args) > 1 and args[1:] == ['--watch']:
+        args = args[:1]
     if tool in ('pwsh', 'powershell'):
         while args and args[0].lower() in ('-nologo', '-noprofile', '-noninteractive'):
             args = args[1:]
@@ -118,7 +134,15 @@ def script_hint(tool, args, base):
         return base
     for call, (purpose, pattern) in SIGNALS.items():
         if re.search(pattern, content, re.I):
-            return Scope('heavy', purpose, '脚本用途待核实', digest([base.definition, stamp]), (tool, *call))
+            readiness = ''
+            if purpose == 'dev':
+                # 构建和打包优先。仅监视文件的脚本需要在完成初始化后显式报到。
+                if re.search(r'\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|pack|test)\b', content, re.I):
+                    return Scope('heavy', 'build', '脚本包含其他步骤', digest([base.definition, stamp]))
+                tcp = re.search(r'\b(?:createServer|serve_forever|(?:Threading)?HTTPServer|uvicorn\.run|listen)\s*\(',
+                                content, re.I)
+                readiness = 'tcp' if tcp and 'AGENT_GUARD_READY_FILE' not in content else 'file'
+            return Scope('heavy', purpose, '脚本用途待核实', digest([base.definition, stamp]), (tool, *call), readiness)
     return base
 
 def inspect(argv, category, activity):
@@ -129,17 +153,20 @@ def inspect(argv, category, activity):
     if category == 'medium' and tool in ('go', 'cargo') and activity == 'command':
         source = '指定包检查'
     base = Scope(category, activity, source, digest(argv))
-    if category == 'service':
+    if category == 'service' and tool not in MANAGERS:
         return base
     if tool in SCRIPTS and category == 'heavy' and activity == 'command':
         return script_hint(tool, args, base)
     manager = tool in MANAGERS
     # 简写也会执行项目脚本，不能比 run 入口少检查一次前后置任务。
-    if manager and args and args[0].lower() in ('test', 'lint', 'check', 'typecheck', 'type-check'):
+    if manager and args and args[0].lower() in (*SERVER_NAMES, 'test', 'lint', 'check', 'typecheck', 'type-check'):
         args = ['run', *args]
     package = manager and bool(args) and args[0].lower() in ('run', 'run-script')
     if not package and tool != 'svelte-check':
         return base
+    if category == 'service':
+        # dev、start 等只是脚本名。只有核实内置入口后才能沿用固定的启动时间。
+        activity = 'command'
     stamps = []
     try:
         if package:
@@ -161,6 +188,10 @@ def inspect(argv, category, activity):
             if not isinstance(script, str) or not re.fullmatch(r'[a-zA-Z0-9_. /-]{1,256}', script):
                 raise ValueError('非单条静态调用')
             words = script.split()
+            if category == 'service' and words and builtin_server(words[0], words[1:]):
+                return base._replace(definition=digest([argv, stamps]))
+            if words and words[0] in SCRIPTS:
+                return script_hint(words[0], words[1:], Scope('heavy', activity, '范围未知', digest([argv, stamps])))
             purpose = intent(tool, tuple(words))
             if purpose in ('build', 'package'):
                 return Scope('heavy', purpose, '自定义构建待识别',
@@ -192,7 +223,7 @@ def inspect(argv, category, activity):
         return Scope('medium', 'check', '单项目类型检查', definition)
     except (ValueError, OSError, RuntimeError):
         # 声明 --medium 也不能把真实存在但无法验证的包装脚本降级。
-        return Scope('heavy', base.activity, '范围未知', digest([argv, stamps]))
+        return Scope('heavy', activity, '范围未知', digest([argv, stamps]))
 
 
 def nested_package(here):

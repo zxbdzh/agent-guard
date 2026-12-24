@@ -94,7 +94,7 @@ def head_waiter(state):
 
 
 def is_startup(item):
-    return item.get('service') or item.get('kind') in EXCLUSIVE
+    return item.get('service') or item.get('activity') == 'dev' or item.get('kind') in EXCLUSIVE
 
 
 def first_gate(state):
@@ -270,7 +270,7 @@ def observe(state, point):
     if head and active.get('held'):
         recovery_sample(head, now, cpu, free, disk if complete else None)
     # 放行与展示分开：缺盘、计数回退、超线都不能沿用上一段的稳定时间。
-    if (not state['reason'] and complete and disk is not None and disk <= PAIR_DISK
+    if (not listener_busy(state) and not state['reason'] and complete and disk is not None and disk <= PAIR_DISK
             and cpu <= PAIR_CPU and free >= PAIR_FREE):
         state.setdefault('pairSince', now)
     else:
@@ -315,6 +315,11 @@ def transaction(path):
         state = json.loads(row[0]) if row else {'queue': []}
         state['queue'] = [q for q in state['queue'] if any(
             identity(p[0]) == p for p in q['owners'] if p)]
+        # 服务归还名额后单独记载。启动器退出或 PID 被复用时清掉旧状态。
+        for key, service in list(state.get('listeners', {}).items()):
+            pid = service['launcher'][0]
+            if identity(pid) != service['launcher']:
+                del state['listeners'][key]
         yield state
         data = json.dumps(state, separators=(',', ':'))
         if not row or row[0] != data:
@@ -326,6 +331,9 @@ def owner_label(value):
 
 
 EXCLUSIVE = ('avd', 'virtualbox')
+
+def listener_busy(state):
+    return any(item['busy'] for item in state.get('listeners', {}).values())
 
 
 def category(item):
@@ -348,7 +356,7 @@ def conflict(active, item):
         return '低内存放行的局部测试须单独运行'
     if 'exclusive' in (category(active), category(item)):
         return '虚拟机启动期间单独运行'
-    if 'service' in (category(active), category(item)):
+    if is_startup(active) or is_startup(item):
         return '服务启动期间单独运行'
     if any(q.get('activity') in ('dev-build', 'rebuild') for q in (active, item)):
         return '开发编译期间单独运行'
@@ -382,7 +390,7 @@ def candidate(queue):
                 break
             if category(item) == 'medium' and not conflict(active, item):
                 return item, waiting[:index]
-            if (category(item) != 'heavy' or item.get('activity') in ('dev-build', 'rebuild')
+            if (category(item) != 'heavy' or is_startup(item) or item.get('activity') in ('dev-build', 'rebuild')
                     or not known_scope(item) or not conflict(active, item)):
                 break
     return first, []
@@ -443,13 +451,13 @@ def pair_blocker(state, recent=True):
 
 def can_ask(state, now, free):
     samples = state.get('samples')
-    return (free >= PAIR_FREE and samples and 0 <= now - samples[-1][0] <= 6
+    return (not listener_busy(state) and free >= PAIR_FREE and samples and 0 <= now - samples[-1][0] <= 6
             and not pair_blocker(state))
 
 def backfill(state, *, review=False):
     """仅在启动项独自等内存时借出首个名额，不改变并行候选和确认规则。"""
     head = head_waiter(state)
-    if (not head or not is_startup(head) or head['frontAt'] is None or not state.get('samples')
+    if (listener_busy(state) or not head or not is_startup(head) or head['frontAt'] is None or not state.get('samples')
             or not state.get('backfillLoad') or any(q['running'] for q in state['queue'])
             or state.get('ordinary', {}).get('reason') != ''):
         return None
@@ -472,6 +480,8 @@ def backfill(state, *, review=False):
 
 
 def waiting_reason(state, item, recent=True):
+    if listener_busy(state):
+        return '监听服务负载回升，等它稳定后再启动'
     queue = state['queue']
     running = [q for q in queue if q['running']]
     if len(running) >= 2:
@@ -647,8 +657,25 @@ class Ticket:
             if child:
                 item['owners'].append(child)
 
-    def close(self):
+    def listener_load(self, busy):
         with transaction(self.path) as state:
+            listener = state.get('listeners', {}).get(self.id)
+            if listener:
+                listener['busy'] = busy
+                if busy:
+                    state.pop('pairSince', None)
+
+    def close(self, *, listening=False):
+        with transaction(self.path) as state:
+            if listening:
+                # 归还和转为监听必须原子完成，且不能让旧申请或模型结果代替启动器交接。
+                item = next((q for q in state['queue'] if q['id'] == self.id), None)
+                if (not item or not item['running'] or item.get('activity') != 'dev'
+                        or item['owners'][0] != identity(os.getpid())):
+                    return
+                state.setdefault('listeners', {})[self.id] = dict(owner=item['owner'], launcher=item['owners'][0], busy=False)
+            else:
+                state.get('listeners', {}).pop(self.id, None)
             state['queue'] = [q for q in state['queue'] if q['id'] != self.id]
             head = head_waiter(state)
             if head and head['frontAt'] is None:
@@ -694,6 +721,8 @@ def status(path=DB, *, panel=False):
                     disk15s=state.get('disk') if recent else None,
                     maxTasks=2, readyTasks=int(ready), pairWait=pair_seconds(state) if recent else None,
                     samplingReason=gate.get('reason') if recent else None, tasks=tasks)
+        if state.get('listeners'):
+            info['listeners'] = [dict(owner=s['owner'], busy=s['busy']) for s in state['listeners'].values()]
         for row, entry in zip(tasks, state['queue']):
             if 'frontAt' not in entry:
                 continue  # 旧版申请没有分段时间，不倒推。
@@ -704,7 +733,7 @@ def status(path=DB, *, panel=False):
             end = now if entry['frontAt'] is None else entry['frontAt']
             ahead = min(row['waitSeconds'], max(0, int(end - entry['since'] - entry.get('priorResource', 0))))
             row.update(aheadSeconds=ahead, resourceSeconds=row['waitSeconds']-ahead)
-            if entry is head and recent and gate.get('held'):
+            if entry is head and not listener_busy(state) and recent and gate.get('held'):
                 row['recovery'] = recovery_progress(head, state['samples'][-1][0])
                 row['lastBreak'] = head.get('lastBreak')
     if panel:

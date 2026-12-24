@@ -492,7 +492,7 @@ class Admission(unittest.TestCase):
                 row, waiting = g.status(self.db)['tasks']
                 self.assertEqual((row['activity'], row['category']), (expected, 'heavy'))
                 self.assertIn('模型建议', row['scope'])
-                self.assertIn('范围未知', waiting['waitReason'])
+                self.assertIn('服务启动' if expected == 'dev' else '范围未知', waiting['waitReason'])
                 b.close()
                 a.close()
             script.write_text('x' * 131073 + body)
@@ -800,6 +800,158 @@ class Admission(unittest.TestCase):
         self.assertIn('归属', b.poll())
         with self.assertRaises(ValueError):
             self.decide(b, a)
+
+    def test_watch_script_needs_local_evidence_even_with_service_flag(self):
+        with chdir(self.db.parent):
+            Path('server.py').write_text('server.serve_forever()')
+            Path('server.mjs').write_text('http.createServer().listen(0)')
+            Path('files.js').write_text('fs.watch("."); open(process.env.AGENT_GUARD_READY_FILE)')
+            Path('package.json').write_text('{"scripts":{"dev":"node server.mjs"}}')
+            for command in ('node server.mjs', 'node --watch server.mjs', 'python -B -u server.py',
+                            'npm run dev', 'node files.js'):
+                for service in (False, True):
+                    evidence = cli.identify(command.split(), service=service)
+                    self.assertEqual((evidence.activity, evidence.category), ('dev', 'heavy'))
+                    self.assertEqual(evidence.readiness, 'file' if command.endswith('files.js') else 'tcp')
+                    self.assertNotIn('server.mjs', str(evidence.hint))
+            self.assertEqual(cli.identify(['npm', 'run', 'dev'], medium=True).readiness, 'tcp')
+            Path('files.py').write_text("Path(os.environ['AGENT_GUARD_READY_FILE']).touch()")
+            self.assertEqual(cli.identify(['python', 'files.py'], service=True).readiness, 'file')
+            for body in ('zipSync(); http.createServer()', 'vite.build(); server.listen()',
+                         'exec("npm run build"); server.listen()', 'console.log("ready")'):
+                Path('server.mjs').write_text(body)
+                self.assertFalse(cli.identify(['node', 'server.mjs']).readiness)
+                with self.assertRaises(ValueError):
+                    cli.identify(['node', 'server.mjs', '--watch'], service=True)
+                with self.assertRaises(ValueError):
+                    cli.identify(['npm', 'run', 'dev'], service=True)
+                self.assertEqual(cli.identify(['npm', 'run', 'dev'], medium=True).category, 'heavy')
+            with self.assertRaises(ValueError):
+                cli.identify(['node', 'server.mjs'], service=True)
+
+    def test_package_listener_cannot_fall_back_to_a_timer_by_name(self):
+        with chdir(self.db.parent):
+            Path('server.mjs').write_text('http.createServer().listen(0)')
+            manifest = Path('package.json')
+            manifest.write_text(json.dumps({'scripts': {
+                'watch': 'node server.mjs', 'start': 'node server.mjs && npm run build',
+                'dev': 'node server.mjs', 'predev': 'npm run build', 'serve': 'vite --host',
+                'preview': 'python -m http.server', 'custom': 'node server.mjs'}}))
+            for command in ('npm start', 'npm run dev', 'pnpm dev'):
+                with self.assertRaises(ValueError):
+                    cli.identify(command.split(), service=True)
+                self.assertEqual(cli.identify(command.split(), medium=True).category, 'heavy')
+            for command in ('pnpm watch', 'npm run watch', 'npm run custom'):
+                self.assertEqual(cli.identify(command.split(), service=True).readiness, 'tcp')
+            for command in ('npm run serve', 'pnpm preview'):
+                self.assertEqual(cli.identify(command.split(), service=True).category, 'service')
+
+    def test_listener_protects_startup_and_stays_out_of_slots_afterwards(self):
+        self.free = 13
+        dev = self.ticket('dev', 'build')
+        dev.activity, dev.source = 'dev', '脚本用途待核实'
+        self.assertTrue(dev.poll())
+        self.assertIsNone(self.advance(dev, 30))
+        self.free = 18
+        self.assertIsNotNone(self.advance(dev, 80))
+        b = self.ticket('B')
+        self.assertTrue(b.poll())
+        dev.close(listening=True)
+        self.assertFalse(dev.admitted)
+        self.assertFalse(b.poll())
+        self.assertFalse(g.inherited_slot(dev.id, False, self.db))
+        c = self.ticket('C')
+        dev.listener_load(True)
+        self.assertIn('监听', c.poll())
+        self.assertIsNone(self.advance(c, self.t + 60))
+        self.assertNotIn('pairWith', g.status(self.db)['tasks'][1])
+        b.close()
+        self.assertIn('监听', c.poll())
+        status = g.status(self.db)
+        self.assertEqual(status['listeners'], [dict(owner=dev.owner, busy=True)])
+        self.assertEqual(status['readyTasks'], 0)
+        self.assertEqual(len(status['tasks']), 1)
+        dev.listener_load(False)
+        self.assertFalse(c.poll())
+        dev.listener_load(True)
+        with g.transaction(self.db) as state:
+            state['listeners'][dev.id]['launcher'][1] -= 1
+        self.assertNotIn('listeners', g.status(self.db))
+        self.assertTrue(c.admitted)
+
+    def test_listener_releases_after_stable_signal_then_restricts_new_starts(self):
+        from subprocess import TimeoutExpired
+        from unittest.mock import Mock
+        watch = cli.guard_watch
+        dev = self.ticket('dev', 'build')
+        dev.activity = 'dev'
+        self.assertTrue(dev.poll())
+        self.assertEqual(self.advance(dev, 15), 15)
+        child = Mock()
+        child.poll.return_value = None
+        def wait(timeout):
+            elapsed = self.t - 15
+            self.assertEqual(dev.admitted, elapsed < 39, elapsed)
+            if elapsed >= 39:
+                status = g.status(self.db)
+                self.assertFalse(status['tasks'])
+                self.assertEqual(status['listeners'][0]['busy'], 41 <= elapsed < 47)
+            if elapsed >= 49:
+                return 7
+            self.t += timeout
+            raise TimeoutExpired('watch', timeout)
+        child.wait.side_effect = wait
+
+        def sample(job):
+            s = self.t - 15
+            if s == 5:
+                return None
+            return watch.Sample(self.t, 10**7 if s >= 15 else 0, 20 * 2**20 if s >= 41 else 0,
+                                15, 2 + int(s >= 24), frozenset({8}))
+        def ready(*_):
+            s = self.t - 15
+            return None if s < 4 else {1 if s < 13 else 2}
+        with (patch.object(watch, 'sample', sample), patch.object(watch, 'readiness', ready),
+              patch('agent_guard.time.monotonic', lambda: self.t), redirect_stderr(io.StringIO())):
+            self.assertEqual(watch.supervise(child, dev, None, None, lambda: True), 7)
+        dev.close()
+        self.assertNotIn('listeners', g.status(self.db))
+        child.kill.assert_not_called()
+
+    def test_listener_requires_unchanged_entry_and_signal_at_handoff(self):
+        from subprocess import TimeoutExpired
+        from unittest.mock import Mock
+        watch = cli.guard_watch
+        for changed in ('script', 'port'):
+            ticket, child = self.ticket('dev', 'build'), Mock()
+            ticket.activity = 'dev'
+            self.assertIsNotNone(self.advance(ticket, self.t + 20))
+            child.poll.return_value = None
+            child.wait.side_effect = [TimeoutExpired('watch', 1)] * 16 + [9]
+            samples = [watch.Sample(i, 0, 0, 50, 1, frozenset({2})) for i in range(16)]
+            with (patch.object(watch, 'sample', side_effect=samples),
+                  patch.object(watch, 'readiness', side_effect=[{80}] * 16 + [set()]),
+                  patch('agent_guard.time.monotonic', return_value=15), redirect_stderr(io.StringIO())):
+                self.assertEqual(watch.supervise(child, ticket, None, None, lambda: changed != 'script'), 9)
+            self.assertTrue(ticket.admitted)
+            ticket.close()
+            self.assertNotIn('listeners', g.status(self.db))
+
+    def test_watch_sampling_cannot_substitute_for_readiness(self):
+        watch = cli.guard_watch
+        point = watch.Sample(0, 0, 0, 20, 1, frozenset({123}))
+        marker = self.db.parent / 'ready'
+        self.assertFalse(watch.readiness(point, marker))
+        marker.touch()
+        self.assertTrue(watch.readiness(point, marker))
+        with patch.object(watch, 'endpoints', return_value=set()):
+            self.assertFalse(watch.readiness(point, None))
+        self.assertIsNone(watch.load(point, point._replace(at=4)))
+        self.assertIsNone(watch.load(point, point._replace(at=1, cpu=-1)))
+        self.assertEqual(watch.load(point, point._replace(at=1, memory=84)), 'busy')
+        self.assertEqual(watch.load(point, point._replace(at=1, cpu=5_000_000)), 'busy')
+        self.assertEqual(watch.load(point, point._replace(at=1, io=2**23)), 'busy')
+        self.assertEqual(watch.load(point, point._replace(at=1, cpu=3_000_000)), 'active')
 
     def test_dev_build_releases_and_requeues_every_round(self):
         from subprocess import TimeoutExpired
