@@ -12,10 +12,10 @@ from contextlib import closing, contextmanager
 DB = Path(__file__).resolve().with_name('state') / 'guard.db'
 WINDOW, RECOVERY, NOTICE = 15, 30, 300
 FLEX_WINDOW, FLEX_TAIL = 40, 10
-LOW, HIGH = 12, 14  # GiB，留给桌面和已有工作负载
+FIRST_FREE = 8  # GiB，普通任务的首个名额，不下调服务和虚拟机启动保护。
+STARTUP_HOLD, STARTUP_FREE = 12, 14
 BUSY, COOL = 70, 60
 PAIR_CPU, PAIR_DISK, PAIR_FREE = 45, 60, 18
-TEST_FREE, TEST_WINDOW = 10, 60  # 低内存只允许明确的局部测试独占，CPU / 磁盘沿用双名额的保守标准。
 DISK_BUSY, DISK_COOL = 95, 80
 win = c.WinDLL('kernel32', use_last_error=True)
 win.OpenProcess.restype = c.c_void_p
@@ -93,15 +93,27 @@ def head_waiter(state):
         return queue[0]
 
 
+def is_startup(item):
+    return item.get('service') or item.get('kind') in EXCLUSIVE
+
+
+def first_gate(state):
+    queue = state.get('queue')
+    if queue and is_startup(queue[0]):
+        return state, STARTUP_HOLD, STARTUP_FREE
+    return state.get('ordinary', state), FIRST_FREE, FIRST_FREE
+
+
 def recovery_sample(head, now, cpu, free, disk):
     # 只给没有运行项时的队首记时，不向下一项或第二名额传递恢复资格。
     points = head.setdefault('recoveryPoints', [])
     if points and not 0 < now - points[-1][0] <= 6:
         points.clear()
         head['lastBreak'] = '采样中断'
-    if free < HIGH or cpu is None or disk is None or disk > DISK_COOL or cpu >= BUSY:
+    minimum = STARTUP_FREE if is_startup(head) else FIRST_FREE
+    if free < minimum or cpu is None or disk is None or disk > DISK_COOL or cpu >= BUSY:
         if points:
-            head['lastBreak'] = (f'内存剩 {free:.1f} GB' if free < HIGH else
+            head['lastBreak'] = (f'内存低于 {minimum} GB' if free < minimum else
                                  '读数不全' if cpu is None or disk is None else
                                  f'磁盘 {disk:.1f}%' if disk > DISK_COOL else f'CPU {cpu:.1f}%')
         points.clear()
@@ -134,16 +146,63 @@ def recovery_progress(item, end):
                 eligible=eligible, ready=eligible and end-start >= FLEX_WINDOW and good >= RECOVERY and tail >= FLEX_TAIL)
 
 
-def memory_reason(free):
-    if free < TEST_FREE:
-        return f'可用内存 {free:.1f} GiB，低于 {TEST_FREE} GiB，暂停新任务'
-    return f'可用内存 {free:.1f} GiB，普通任务需 ≥ {HIGH} GiB'
+def memory_reason(free, high):
+    if free < FIRST_FREE:
+        return f'可用内存低于 {FIRST_FREE} GiB，暂停新任务'
+    if round(free, 1) >= high:  # 不能把 13.99 显示成已经达到 14。
+        return f'可用内存低于 {high} GiB'
+    return f'可用内存 {free:.1f} GiB，需 ≥ {high} GiB'
+
+
+def update_gate(gate, low, high, elapsed, now, cpu, free, disk):
+    if disk is not None and disk >= DISK_BUSY:
+        gate['diskHeld'] = True
+    if free < low or (cpu is not None and cpu >= BUSY) or gate.get('diskHeld'):
+        gate['held'] = True
+    stable_disk = not gate.get('diskHeld') or (disk is not None and disk <= DISK_COOL)
+    if cpu is None or free < high or cpu > COOL or not stable_disk:
+        gate.pop('coolSince', None)
+    elif gate.get('held'):
+        if now - gate.setdefault('coolSince', now) >= RECOVERY:
+            gate['held'] = False
+            gate['diskHeld'] = False
+            gate.pop('coolSince', None)
+    reason = ''
+    if free < low or (free < high and not gate.get('held')):
+        reason = memory_reason(free, high)
+    elif cpu is None:
+        reason = f'正在采样 CPU（{int(elapsed)}/{WINDOW} 秒）'
+    elif cpu >= BUSY:
+        reason = f'CPU {WINDOW} 秒均值 {cpu:.1f}%'
+    elif gate.get('held') or gate.get('diskHeld'):
+        blockers = []
+        if free < high:
+            blockers.append(memory_reason(free, high))
+        if cpu > COOL:
+            blockers.append(f'CPU {cpu:.1f}%，需 ≤{COOL}%')
+        if gate.get('diskHeld'):
+            if disk is None:
+                blockers.append('磁盘计数暂不可用')
+            elif disk > DISK_COOL:
+                blockers.append(f'磁盘忙碌 {disk:.1f}%，需 ≤{DISK_COOL}%')
+            else:
+                blockers.append('磁盘已回落')
+        if blockers:
+            reason = '；'.join(blockers) + f'，连续稳定 {RECOVERY} 秒后恢复'
+        else:
+            reason = f'等待可用内存 ≥ {high} GiB 且 CPU ≤ {COOL}% 连续稳定 {RECOVERY} 秒'
+    gate['reason'] = reason
 
 
 def observe(state, point):
     now, idle, total, free = point[:4]
     history = state.setdefault('samples', [])
     head = head_waiter(state)
+    # 原状态仍供启动和第二名额使用。两套保护共用读数，换队首时不互借恢复时间。
+    if 'ordinary' not in state:
+        state['ordinary'] = {k: state[k] for k in ('held', 'diskHeld', 'reason') if k in state}
+    gates = ((state, STARTUP_HOLD, STARTUP_FREE), (state['ordinary'], FIRST_FREE, FIRST_FREE))
+    active, _, minimum = first_gate(state)
     if history:
         delta = now - history[-1][0]
         if delta < 0:
@@ -151,35 +210,29 @@ def observe(state, point):
             previous_wall = history[-1][5] if len(history[-1]) > 5 else None
             current_wall = point[5] if len(point) > 5 else None
             if current_wall is not None and previous_wall is not None and current_wall <= previous_wall:
-                return state.get('reason', '')
-            # 墙上时间已前进，按重启或时钟重置处理，不能沿用旧窗口。
+                return active.get('reason', '')
+        if not 0 <= delta <= 6:
+            # 重启、睡眠或采样中断都不能沿用旧窗口。
             history.clear()
             state.pop('pairSince', None)
-            state.pop('coolSince', None)
-        elif delta > 6:
-            # 睡眠或采样中断不算作连续低负载。
-            history.clear()
-            state.pop('pairSince', None)
-            state.pop('coolSince', None)
+            for gate, _, _ in gates:
+                gate.pop('coolSince', None)
     if history and now - history[-1][0] < 0.5:
         # 多人轮询时复用采样点；反复替换最后一点会让整个队列始终攒不够 15 秒。
         missing = (len(point) < 5 or not point[4] or len(history[-1]) < 5
                    or point[4].keys() != history[-1][4].keys())
         if missing or free < PAIR_FREE:
             state.pop('pairSince', None)
-        if head and (missing or not TEST_FREE <= free < HIGH):
-            head.pop('testSince', None)
-        if head and (missing or free < LOW):
-            head.pop('mediumSince', None)
-        if head and head.get('recoveryPoints') and (missing or free < HIGH):
+        if head and head.get('recoveryPoints') and (missing or free < minimum):
             head.pop('recoveryPoints')
-            head['lastBreak'] = f'内存剩 {free:.1f} GB' if free < HIGH else '磁盘读数不全'
-        if free < HIGH:
-            state.pop('coolSince', None)
-            if free < LOW:
-                state['held'] = True
-            state['reason'] = memory_reason(free)
-        return state['reason']
+            head['lastBreak'] = f'内存低于 {minimum} GB' if free < minimum else '磁盘读数不全'
+        for gate, low, high in gates:
+            if free < high:
+                gate.pop('coolSince', None)
+                if free < low:
+                    gate['held'] = True
+                gate['reason'] = memory_reason(free, high)
+        return active['reason']
     history.append(point)
     while len(history) > 1 and now - history[1][0] >= WINDOW:
         history.pop(0)
@@ -204,69 +257,17 @@ def observe(state, point):
         if not 0 <= cpu <= 100:
             cpu = None
     state['cpu'] = round(cpu, 1) if cpu is not None else None
-    if disk is not None and disk >= DISK_BUSY:
-        state['diskHeld'] = True
-    if free < LOW or (cpu is not None and cpu >= BUSY) or state.get('diskHeld'):
-        state['held'] = True
-    stable_disk = not state.get('diskHeld') or (disk is not None and disk <= DISK_COOL)
-    if cpu is None or free < HIGH or cpu > COOL or not stable_disk:
-        state.pop('coolSince', None)
-    if state.get('held') and stable_disk and free >= HIGH and cpu is not None and cpu <= COOL:
-        if now - state.setdefault('coolSince', now) >= RECOVERY:
-            state['held'] = False
-            state['diskHeld'] = False
-            state.pop('coolSince', None)
-    if head:
-        if state.get('held'):
-            recovery_sample(head, now, cpu, free, disk if complete else None)
-        quiet = (cpu is not None and cpu <= PAIR_CPU and complete
-                 and disk is not None and 0 <= disk <= PAIR_DISK)
-        # 排了很久的中量任务只在队首重新实测。内存短暂回升不清零，也不继承前项的读数。
-        if (quiet and free >= LOW and head['frontAt'] is not None and now - head['since'] >= NOTICE
-                and category(head) == 'medium' and head.get('project')
-                and head.get('activity') in ('build', 'check', 'test')):
-            head.setdefault('mediumSince', now)
-        else:
-            head.pop('mediumSince', None)
-        # 更低内存仍只允许原来的单目标测试，且必须先独自等资源满五分钟。
-        if (quiet and head['frontAt'] is not None and now - head['frontAt'] >= NOTICE
-                and TEST_FREE <= free < HIGH):
-            head.setdefault('testSince', now)
-        else:
-            head.pop('testSince', None)
-    reason = ''
-    # 普通任务至少需要 14 GiB；跌破 12 GiB 后仍要走原有的连续恢复观察。
-    if free < LOW or (free < HIGH and not state.get('held')):
-        reason = memory_reason(free)
-    elif cpu is None:
-        reason = f'正在采样 CPU（{int(now-start)}/{WINDOW} 秒）'
-    elif cpu >= BUSY:
-        reason = f'CPU {WINDOW} 秒均值 {cpu:.1f}%'
-    elif state.get('held') or state.get('diskHeld'):
-        blockers = []
-        if free < HIGH:
-            blockers.append(f'可用内存 {free:.1f} GiB，需 ≥ {HIGH} GiB')
-        if cpu > COOL:
-            blockers.append(f'CPU {cpu:.1f}%，需 ≤{COOL}%')
-        if state.get('diskHeld'):
-            if disk is None:
-                blockers.append('磁盘计数暂不可用')
-            elif disk > DISK_COOL:
-                blockers.append(f'磁盘忙碌 {disk:.1f}%，需 ≤{DISK_COOL}%')
-            else:
-                blockers.append('磁盘已回落')
-        if blockers:
-            reason = '；'.join(blockers) + f'，连续稳定 {RECOVERY} 秒后恢复'
-        else:
-            reason = f'等待可用内存 ≥ {HIGH} GiB 且 CPU ≤ {COOL}% 连续稳定 {RECOVERY} 秒'
+    for gate, low, high in gates:
+        update_gate(gate, low, high, now - start, now, cpu, free, disk)
+    if head and active.get('held'):
+        recovery_sample(head, now, cpu, free, disk if complete else None)
     # 放行与展示分开：缺盘、计数回退、超线都不能沿用上一段的稳定时间。
-    if (not reason and complete and disk is not None and disk <= PAIR_DISK
+    if (not state['reason'] and complete and disk is not None and disk <= PAIR_DISK
             and cpu <= PAIR_CPU and free >= PAIR_FREE):
         state.setdefault('pairSince', now)
     else:
         state.pop('pairSince', None)
-    state['reason'] = reason
-    return reason
+    return active['reason']
 
 
 def job_name(ticket_id):
@@ -343,27 +344,6 @@ def conflict(active, item):
     return ''
 
 
-def medium_seconds(state, item):
-    if not state.get('reason') or 'mediumSince' not in item or head_waiter(state) is not item:
-        return 0
-    return int(state['samples'][-1][0] - item['mediumSince'])
-
-
-def low_memory_test(state):
-    head = head_waiter(state)
-    if not head or 'testSince' not in head:
-        return None
-    # 只跨过尚未让行的已知重任务；不能越过同仓库的工作、未知边界或独占请求。
-    projects = set()
-    for item in state['queue']:
-        if not item.get('project') or item['running']:
-            return None
-        if category(item) == 'medium' and item.get('smallTest') and item.get('activity') == 'test':
-            return item if projects.isdisjoint(item['project']) else None
-        if category(item) != 'heavy' or item.get('yielded'):
-            return None
-        projects.update(item['project'])
-    return None
 
 
 def candidate(queue):
@@ -392,16 +372,6 @@ def waiting_reason(state, item, recent=True):
     running = [q for q in queue if q['running']]
     if len(running) >= 2:
         return '两个名额都在使用中'
-    if not running and recent:
-        if medium_seconds(state, item) >= TEST_WINDOW:
-            return ''
-        solo = low_memory_test(state)
-        if solo:
-            elapsed = state['samples'][-1][0] - queue[0]['testSince']
-            if elapsed >= TEST_WINDOW:
-                return '' if item is solo else '等待局部测试单独运行'
-            if item is solo:
-                return f'低内存单跑：等待负载连续稳定（{int(elapsed)}/{TEST_WINDOW} 秒）'
     chosen, _ = candidate(queue)
     if running:
         active = running[0]
@@ -420,14 +390,13 @@ def waiting_reason(state, item, recent=True):
         return '按顺序等待前面的任务'
     if not recent:
         return '等待新的负载读数'
-    if state.get('reason'):
-        if not running and head_waiter(state) is item and state.get('held'):
+    gate, _, _ = first_gate(state)
+    if gate.get('reason'):
+        if not running and head_waiter(state) is item and gate.get('held'):
             progress = recovery_progress(item, state['samples'][-1][0])
             if progress and progress['ready']:
                 return ''
-        if (elapsed := medium_seconds(state, item)) and state['samples'][-1][3] < HIGH:
-            return f'中量任务单跑：等待负载连续稳定（{elapsed}/{TEST_WINDOW} 秒）'
-        return state['reason']
+        return gate['reason']
     if running:
         seconds = pair_seconds(state)
         if seconds is None:
@@ -456,9 +425,8 @@ def pair_request(action, request, peer, sender, path=DB):
 
 class Ticket:
     def __init__(self, kind, owner=None, path=DB, *, project=None, service=False, requester=None,
-                 activity=None, small_test=False):
+                 activity=None):
         self.activity = activity
-        self.small_test = small_test
         self.project = project
         self.service = service
         self.requester = requester
@@ -484,7 +452,7 @@ class Ticket:
                                   owners=[identity(os.getpid())], since=self.started, running=False,
                                   frontAt=None,
                                   project=self.project, service=self.service, requester=self.requester,
-                                  activity=self.activity, smallTest=self.small_test))
+                                  activity=self.activity))
             head = head_waiter(state)
             if head and head['frontAt'] is None:
                 head['frontAt'] = max(head['since'], point[0])
@@ -496,30 +464,12 @@ class Ticket:
                 if self.kind in EXCLUSIVE and first is not item:
                     return f'前面有 {first["kind"]} ({first["owner"]})：{reason}'
                 return reason
-            if medium_seconds(state, item) >= TEST_WINDOW:
-                item['soloMedium'] = True
-                skipped = []
-            elif low_memory_test(state) is item:
-                item['lowMemoryTest'] = True
-                # 真正取得名额才消费让行次数。被让行的队首暂停累计独自等资源的时间。
-                skipped = queue[:queue.index(item)]
-                if skipped:
-                    head['priorResource'] = max(0, point[0] - head['frontAt'])
-                    head['frontAt'] = None
-                    head.pop('testSince', None)
-            else:
-                chosen, earlier = candidate(queue)
-                if chosen is not item:
-                    return '按顺序等待前面的任务'
-                skipped = [earlier] if earlier else []
-            if skipped:
-                for earlier in skipped:
-                    earlier['yielded'] = True
-                # 旧入口只认识队首，运行项始终排在等待项之前。
+            _, earlier = candidate(queue)
+            if earlier:
+                # 真正取得第二名额才消费让行次数，运行项排在等待项之前。
+                earlier['yielded'] = True
                 queue.remove(item)
-                queue.insert(queue.index(skipped[0]), item)
-            item.pop('testSince', None)
-            item.pop('mediumSince', None)
+                queue.insert(queue.index(earlier), item)
             item.update(running=True, runAt=time.monotonic())
             item.pop('recoveryPoints', None)
             state.pop('pairSince', None)
@@ -557,6 +507,7 @@ def status(path=DB, *, panel=False):
     with transaction(path) as state:
         recent = state.get('samples') and 0 <= now - state['samples'][-1][0] <= 6
         head = head_waiter(state)
+        gate, low, high = first_gate(state)
         tasks = [dict(kind=q['kind'], owner=q['owner'], category=category(q), activity=q.get('activity'),
                       waitReason='' if q['running'] else waiting_reason(state, q, recent),
                       state='running' if q['running'] else 'queued',
@@ -578,7 +529,7 @@ def status(path=DB, *, panel=False):
         info = dict(availableGiB=round(free, 2), cpu15s=state['cpu'] if recent else None,
                     disk15s=state.get('disk') if recent else None,
                     maxTasks=2, readyTasks=int(ready), pairWait=pair_seconds(state) if recent else None,
-                    samplingReason=state.get('reason') if recent else None, tasks=tasks)
+                    samplingReason=gate.get('reason') if recent else None, tasks=tasks)
         for row, entry in zip(tasks, state['queue']):
             if 'frontAt' not in entry:
                 continue  # 旧版申请没有分段时间，不倒推。
@@ -589,7 +540,7 @@ def status(path=DB, *, panel=False):
             end = now if entry['frontAt'] is None else entry['frontAt']
             ahead = min(row['waitSeconds'], max(0, int(end - entry['since'] - entry.get('priorResource', 0))))
             row.update(aheadSeconds=ahead, resourceSeconds=row['waitSeconds']-ahead)
-            if entry is head and recent and state.get('held'):
+            if entry is head and recent and gate.get('held'):
                 row['recovery'] = recovery_progress(head, state['samples'][-1][0])
                 row['lastBreak'] = head.get('lastBreak')
     if panel:
@@ -601,9 +552,8 @@ def status(path=DB, *, panel=False):
             info.update(source='Windows', ticks=[idle, total], totalGiB=round(memory()[0], 2),
                         diskTicks=disks() if info['disk15s'] is None else {})
         info.update(gate=None,
-                    limits=dict(memoryLow=HIGH, memoryHigh=HIGH, memoryHold=LOW, cpuHigh=BUSY, cpuLow=COOL,
+                    limits=dict(memoryLow=high, memoryHigh=high, memoryHold=low, cpuHigh=BUSY, cpuLow=COOL,
                                 pairCpu=PAIR_CPU, pairDisk=PAIR_DISK, pairFree=PAIR_FREE,
-                                testFree=TEST_FREE, testWindow=TEST_WINDOW,
                                 flexWindow=FLEX_WINDOW, flexTail=FLEX_TAIL,
                                 diskHigh=DISK_BUSY, diskLow=DISK_COOL, windowSeconds=WINDOW,
                                 recoverySeconds=RECOVERY))
@@ -611,11 +561,11 @@ def status(path=DB, *, panel=False):
             # 按最后的真实采样点计算，排队者退出后不能靠刷新面板积累稳定时间。
             samples = state['samples']
             end = samples[-1][0]
-            stable = int(end - state['coolSince']) if 'coolSince' in state else None
-            info['gate'] = dict(held=bool(state.get('held')), stableSeconds=stable,
+            stable = int(end - gate['coolSince']) if 'coolSince' in gate else None
+            info['gate'] = dict(held=bool(gate.get('held')), stableSeconds=stable,
                                 sampleSeconds=min(WINDOW, int(end - samples[0][0])))
             info['gateFreeGiB'] = round(samples[-1][3], 2)
-            info['diskHeld'] = bool(state.get('diskHeld'))
+            info['diskHeld'] = bool(gate.get('diskHeld'))
         for task, entry in zip(tasks, state['queue']):
             if entry['running'] and entry['kind'] not in ('avd', 'virtualbox'):
                 task['job'] = job_usage(entry)

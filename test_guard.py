@@ -35,11 +35,11 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(state['cpu'], 70)
         for t in range(20, 50, 5):
             self.assertTrue(g.observe(state, [t, 450 + (t-15)*80, t*100, 16]))
-        self.assertTrue(g.observe(state, [50, 3250, 5000, 13]))
+        self.assertTrue(g.observe(state, [50, 3250, 5000, 7.99]))
         for t in range(55, 85, 5):
             self.assertTrue(g.observe(state, [t, 450 + (t-15)*80, t*100, 14]))
         self.assertFalse(g.observe(state, [85, 6050, 8500, 14]))
-        self.assertTrue(g.observe(state, [85.1, 6058, 8510, 11.9]))
+        self.assertTrue(g.observe(state, [85.1, 6058, 8510, 7.99]))
         self.assertTrue(g.observe(state, point(160)))
         self.assertNotIn('coolSince', state)
 
@@ -57,9 +57,9 @@ class GuardTests(unittest.TestCase):
 
     def test_memory_is_checked_even_when_cpu_is_cold(self):
         state = {}
-        self.assertIn('内存', g.observe(state, point(0, free=11)))
+        self.assertIn('内存', g.observe(state, point(0, free=7)))
         for t in range(5, 80, 5):
-            self.assertTrue(g.observe(state, point(t, free=13)))
+            self.assertTrue(g.observe(state, point(t, free=7.99)))
         for t in range(80, 110, 5):
             self.assertTrue(g.observe(state, point(t, free=15)))
         self.assertFalse(g.observe(state, point(110)))
@@ -83,7 +83,7 @@ class GuardTests(unittest.TestCase):
         def stamped(t):
             return point(t, free=13) + [{'0': [t * 98.5, t * 100]}, t]
 
-        state = {'held': True, 'diskHeld': True}
+        state = {'held': True, 'diskHeld': True, 'queue': [dict(kind='avd', running=False)]}
         for t in range(0, 21, 5):
             reason = g.observe(state, stamped(t))
         self.assertIn('可用内存 13.0 GiB', reason)

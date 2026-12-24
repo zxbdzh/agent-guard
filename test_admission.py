@@ -122,181 +122,83 @@ class Admission(unittest.TestCase):
             row = g.status(self.db)['tasks'][0]
             self.assertEqual((row['aheadSeconds'], row['resourceSeconds']), (20,50))
 
-    def small(self, name):
-        return g.Ticket('medium:build', path=self.db, project=[name], activity='test',
-                        requester=self.sender, small_test=True)
-
-    def test_backlogged_medium_head_gets_one_fresh_stable_window(self):
-        with patch('agent_guard.time.monotonic', lambda: self.t):
-            active = self.start()
-            head = g.Ticket('medium:build', path=self.db, project=['A'], activity='build')
-            other = self.small('B')
+    def test_ordinary_head_uses_eight_gib_after_normal_sampling(self):
+        # 未识别项目的重任务曾把后面的所有检查堵在 14 GiB 线前。
+        with patch('agent_guard.time.monotonic', lambda: self.t), patch('guard_argus.latest', return_value=None), \
+                patch('guard_panel.avd_status', return_value=None):
+            self.free = 9.7
+            head, check = self.ticket(None, 'build'), self.ticket('B')
             self.assertTrue(head.poll())
-            self.assertTrue(other.poll())
-            self.t, self.free = 900, 13.4
-            active.close()
-            self.assertTrue(head.poll())
-            self.assertIsNone(self.advance(head, 970))  # 断档后先积累 15 秒读数，再观察 60 秒。
-            self.assertIn('55/60', g.status(self.db)['tasks'][0]['waitReason'])
-            self.t = 975
-            self.assertTrue(other.poll())
-            self.assertEqual(g.status(self.db)['readyTasks'], 1)
+            self.assertTrue(check.poll())
+            self.assertIsNone(self.advance(check, 15))
+            panel = g.status(self.db, panel=True)
+            self.assertEqual([panel['limits'][key] for key in ('memoryLow', 'memoryHigh', 'pairFree')], [8, 8, 18])
+            self.assertEqual([not row['waitReason'] for row in panel['tasks']], [True, False])
             self.assertFalse(head.poll())
-            self.free = 20
-            self.assertIsNone(self.advance(other, 1040))
-            running, waiting = g.status(self.db)['tasks']
-            self.assertTrue(running['soloMedium'])
-            self.assertNotIn('pairWith', waiting)
             head.close()
-            self.assertFalse(other.poll())
+            self.free = 8
+            self.assertFalse(check.poll())
 
-    def test_medium_solo_guards_and_short_dips(self):
-        def replay(**changes):
-            head = dict(kind='medium:build', activity='check', project=['A'], running=False, since=0, frontAt=0)
-            head.update(changes)
+    def test_dense_polling_and_subsecond_dip_below_eight(self):
+        head = dict(kind='go', running=False, since=-600, frontAt=-600, project=['A'])
+        state = dict(queue=[head])
+        for i in range(151):
+            t = i / 10
+            g.observe(state, [t, 60*t, 100*t, 8, {'0': [50*t, 100*t]}])
+            self.assertEqual(bool(g.waiting_reason(state, head)), t < 15)
+        g.observe(state, [15.1, 906, 1510, 7.99, {'0': [755, 1510]}])
+        self.assertIn('低于 8 GiB', g.waiting_reason(state, head))
+        for t in range(20, 51, 5):
+            g.observe(state, [t, 60*t, 100*t, 8, {'0': [50*t, 100*t]}])
+            self.assertEqual(bool(g.waiting_reason(state, head)), t < 50)
+
+    def test_startups_never_inherit_the_ordinary_recovery_window(self):
+        for kind, service in (('avd', False), ('virtualbox', False), ('medium:build', True)):
+            with self.subTest(kind=kind), patch('agent_guard.time.monotonic', lambda: self.t), \
+                    patch('guard_argus.latest', return_value=None), patch('guard_panel.avd_status', return_value=None):
+                self.db = self.db.with_name(kind.replace(':', '-') + '.db')
+                self.t, self.free = 0, 9.7
+                task = self.ticket('A', 'build')
+                startup = g.Ticket(kind, path=self.db, service=service)
+                self.assertTrue(task.poll())
+                self.assertTrue(startup.poll())
+                self.assertEqual(self.advance(task, 15), 15)
+                task.close()
+                self.assertTrue(startup.poll())  # 同一采样点换队首也必须使用启动保护线。
+                self.free = 13.99
+                self.assertIsNone(self.advance(startup, 365))
+                panel = g.status(self.db, panel=True)
+                self.assertEqual(panel['limits']['memoryHigh'], 14)
+                self.assertIn('14 GiB', panel['tasks'][0]['waitReason'])
+                self.free = 14
+                self.assertEqual(self.advance(startup, 405), 400)
+                startup.close()
+
+    def test_cancelled_startup_only_keeps_shared_load_blockers(self):
+        for cpu in (45, 70):
+            startup = dict(kind='avd', running=False, since=0, frontAt=0)
+            ordinary = dict(kind='build', running=False, since=0, frontAt=None)
+            state = dict(queue=[startup, ordinary])
+            for t in range(0, 16, 5):
+                g.observe(state, [t, (100-cpu)*t, 100*t, 9.7, {'0': [60*t, 100*t]}])
+            self.assertTrue(g.waiting_reason(state, startup))
+            state['queue'].pop(0)
+            # 换队首不必等到下一次采样。开机专属的内存保护不挡普通任务，CPU 保护仍然有效。
+            self.assertEqual(bool(g.waiting_reason(state, ordinary)), cpu == 70)
+
+    def test_first_task_at_eight_keeps_cpu_disk_and_flex_guards(self):
+        for cpu, busy in ((70, 30), (30, 95)):
+            head = dict(kind='build', running=False, since=-600, frontAt=-600)
             state = dict(queue=[head])
-            for t in range(285, 361, 5):
-                g.observe(state, [t, 55*t, 100*t, 12, {'0': [40*t, 100*t]}])
-                if t < 360:
-                    self.assertTrue(g.waiting_reason(state, head))
-            return state, head
-
-        for changes in ({'kind': 'build'}, {'kind': 'avd'}, {'service': True}, {'project': None},
-                        {'activity': 'command'}, {'activity': 'package'}, {'since': 61}):
-            self.assertTrue(g.waiting_reason(*replay(**changes)), changes)
-        state, head = replay()
-        self.assertFalse(g.waiting_reason(state, head))
-        g.observe(state, [360.1, 19805, 36010, 11.99, {'0': [14404, 36010]}])
-        self.assertTrue(g.waiting_reason(state, head))
-        for idle, disk in ((54, 40), (55, 39), (55, None)):
-            state, head = replay()
-            g.observe(state, [365, 55*360 + 5*idle, 36500, 13, {} if disk is None else {'0': [14400+5*disk, 36500]}])
-            self.assertTrue(g.waiting_reason(state, head))
-        # 卡在恢复线附近时，短暂高于 14 GiB 的好读数也能计入中量单跑时间。
-        state, head = replay(activity='test', smallTest=True)
-        g.observe(state, [365, 55*365, 36500, 14.1, {'0': [14600, 36500]}])
-        g.observe(state, [370, 55*370, 37000, 13.5, {'0': [14800, 37000]}])
-        self.assertFalse(g.waiting_reason(state, head))
-
-    def test_low_memory_test_waits_at_front_and_keeps_the_slot_exclusive(self):
-        with patch('agent_guard.time.monotonic', lambda: self.t):
-            first = self.start()
-            self.free = 10
-            test, other = self.small('A'), self.small('B')
-            self.assertTrue(test.poll())
-            self.assertTrue(other.poll())
-            self.t = 400  # 等前项的时间不能当作独自等资源。
-            first.close()
-            self.assertIsNone(self.advance(test, 755))
-            self.assertEqual(g.status(self.db)['readyTasks'], 0)
-            self.assertIn('55/60', g.status(self.db)['tasks'][0]['waitReason'])
-            self.t = 760
-            self.assertTrue(other.poll())
-            self.assertEqual(g.status(self.db)['readyTasks'], 1)
-            self.assertFalse(test.poll())
-            self.free = 20
-            self.assertIsNone(self.advance(other, 850))
-            row, waiting = g.status(self.db)['tasks']
-            self.assertTrue(row['lowMemoryTest'])
-            self.assertNotIn('pairWith', waiting)
-            with self.assertRaises(ValueError):
-                self.decide(other, test)
-            test.close()
-            self.assertFalse(other.poll())
-
-    def test_low_memory_crosses_heavy_backlog_only_once(self):
-        with patch('agent_guard.time.monotonic', lambda: self.t):
-            self.free = 11
-            first, second = self.ticket('A', 'go'), self.ticket('B', 'cargo')
-            small, later = self.small('C'), self.small('D')
-            for item in (first, second, small, later):
-                self.assertTrue(item.poll())
-            self.assertIsNone(self.advance(first, 360))
-            status = g.status(self.db)
-            self.assertEqual(status['readyTasks'], 1)
-            self.assertEqual([q['waitReason'] == '' for q in status['tasks']], [False, False, True, False])
-            self.assertTrue(later.poll())
-            self.assertFalse(small.poll())
-            self.t = 380
-            small.close()
-            self.assertIsNone(self.advance(later, 750))
-            head, mid, tail = g.status(self.db)['tasks']
-            self.assertEqual([row['ref'] for row in (head, mid, tail)], [first.id, second.id, later.id])
-            self.assertEqual((head['aheadSeconds'], head['resourceSeconds']), (20, 730))
-            first.close()
-            self.assertIsNone(self.advance(later, 1110))
-            self.free = 14
-            self.assertEqual(self.advance(second, 1150), 1145)
-
-    def test_low_memory_restarts_on_bad_or_missing_readings(self):
-        with patch('agent_guard.time.monotonic', lambda: self.t):
-            self.free = 10
-            test = self.small('A')
-            self.assertTrue(test.poll())
-            self.assertIsNone(self.advance(test, 355))
-            self.free = 9.99
-            self.assertTrue(test.poll())  # 同一时刻更新内存，不能沿用旧资格。
-            self.free = 10
-            self.assertIsNone(self.advance(test, 415))
-            self.disk = None
-            self.assertTrue(test.poll())
-            self.disk = 60
-            self.assertIsNone(self.advance(test, 475))
-            self.t = 490
-            self.assertTrue(test.poll())
-            self.assertEqual(self.advance(test, 570), 565)
-
-    def test_dense_polling_in_both_memory_bands_preserves_the_sampling_window(self):
-        for free in (11, 13.99):
-            head = dict(kind='go', running=False, since=0, frontAt=0, project=['A'])
-            test = dict(kind='medium:build', activity='test', smallTest=True, running=False, project=['B'])
-            state = dict(queue=[head, test])
-            # 很多等待者在两次采样之间轮询，不能让首个读数一直被覆盖，也不能提前放行。
-            for i in range(3601):
-                t = i / 10
-                g.observe(state, [t, 60*t, 100*t, free, {'0': [50*t, 100*t]}])
+            for t in range(0, 81, 5):
+                g.observe(state, [t, (100-cpu)*t, 100*t, 9.7, {'0': [(100-busy)*t, 100*t]}])
                 self.assertTrue(g.waiting_reason(state, head))
-                if i < 3600:
-                    self.assertTrue(g.waiting_reason(state, test))
-            self.assertFalse(g.waiting_reason(state, test))
-            g.observe(state, [360.1, 21606, 36010, 9.99, {'0': [18005, 36010]}])
-            self.assertTrue(g.waiting_reason(state, test))
-
-    def test_low_memory_rechecks_cpu_and_each_disk_before_yield(self):
-        for cpu, disk in ((46, 60), (45, 61)):
-            head = dict(kind='go', running=False, since=0, frontAt=0, project=['A'])
-            test = dict(kind='medium:build', activity='test', smallTest=True, running=False, project=['B'])
-            state = dict(queue=[head, test])
-            for t in range(285, 361, 5):
-                g.observe(state, [t, (100-cpu)*t, 100*t, 11, {'0': [95*t, 100*t], '1': [(100-disk)*t, 100*t]}])
-            self.assertTrue(g.waiting_reason(state, test))
-            self.assertNotIn('yielded', head)
-
-    def test_low_memory_never_skips_a_barrier_or_an_earlier_test(self):
-        with patch('agent_guard.time.monotonic', lambda: self.t):
-            self.free = 11
-            for blocker in (self.ticket('A', 'avd'), self.ticket('A', 'virtualbox'),
-                            self.ticket(None, 'build'), self.ticket('B', 'go'),
-                            self.ticket('A'), self.ticket('A', 'medium:build'),
-                            g.Ticket('medium:build', path=self.db, project=['A'], service=True)):
-                with self.subTest(kind=blocker.kind, project=blocker.project):
-                    test = self.small('B')
-                    self.assertTrue(blocker.poll())
-                    self.assertIsNone(self.advance(test, self.t + 375))
-                    self.assertEqual(g.status(self.db)['readyTasks'], 0)
-                    blocker.close()
-                    test.close()
-
-    def test_low_memory_needs_a_single_explicit_test_not_a_medium_hint(self):
-        for command in ('python -B -m unittest test_guard.Guard.test_queue', 'python -m pytest test_x.py::test_one',
-                        'pytest -q test_x.py', 'node --test a.test.js', 'vitest run a.test.ts',
-                        'pnpm exec vitest run one.test.ts', 'jest --runInBand one.test.js', 'go test ./one'):
-            self.assertTrue(cli.small_test(command.split(), 'medium'), command)
-        for command in ('npm test', 'node test_all.js', 'python -m unittest discover', 'pytest one.py two.py',
-                        'vitest a.test.ts', 'node --test a?.js', 'npx tsc --noEmit', 'go test ./...',
-                        'cargo test -p large', 'gradlew test', 'unknown test'):
-            self.assertFalse(cli.small_test(command.split(), 'medium'), command)
-        self.assertFalse(cli.small_test(['pytest', 'test_x.py'], 'heavy'))
+        head = dict(kind='build', running=False, since=0, frontAt=0)
+        for t in range(260, 301, 5):
+            g.recovery_sample(head, t, 62 if t == 285 else 40, 8, 40)
+        self.assertTrue(g.recovery_progress(head, 300)['ready'])
+        g.recovery_sample(head, 301, 40, 7.99, 40)
+        self.assertIsNone(g.recovery_progress(head, 301))
 
     def test_only_this_pair_gets_two_slots(self):
         a, b, c = self.start(), self.ticket('B'), self.ticket('C')
@@ -519,7 +421,7 @@ class Admission(unittest.TestCase):
             self.assertEqual(cli.run([sys.executable,'-m','pytest','test_a.py'], medium=True), 7)
             spawn.return_value.wait.assert_called_once_with()
             self.assertTrue(ticket.call_args.args[0].startswith('medium:'))
-            self.assertTrue(ticket.call_args.kwargs['small_test'])
+            self.assertEqual(ticket.call_args.kwargs['activity'], 'test')
             ticket.return_value.close.assert_called_once()
 
 

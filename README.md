@@ -99,18 +99,16 @@ For example, `agent-guard classify --medium -- npx tsc --noEmit` returns `medium
 
 | Situation | Condition |
 | --- | --- |
-| Normal admission | Requires at least 14 GiB of available memory. Below 10 GiB no new task may start. |
-| Trigger recovery hold | 15-second average CPU ≥ 70%, or available memory < 12 GiB, or the busiest physical disk averaging ≥ 95% busy over 15 seconds |
-| Recover | CPU ≤ 60% and memory ≥ 14 GiB; if disk protection was triggered, the busiest disk must also be ≤ 80%. Recovery needs 30 consecutive seconds |
-| Alternative for the first slot | If no task is running and the queue head has waited at least 5 minutes, its last 40 seconds must include 30 seconds at CPU ≤ 60%, including the last 10 uninterrupted. Throughout: CPU < 70%, free memory ≥ 14 GiB, busiest disk ≤ 80%, no missing samples. This never opens a second slot. |
-| Medium task at the front | After 5 minutes in the queue, a known project's medium build, check or test can run alone. With no running tasks, the head needs 60 consecutive seconds of complete readings with ≥ 12 GiB available, CPU ≤ 45% and busiest disk ≤ 60%. A different task cannot use that time. |
-| Solo test under memory pressure | While nothing is running, the head must first spend 5 minutes waiting for resources alone. Then require 60 continuous seconds with 10 ≤ available GiB < 14, CPU ≤ 45%, busiest disk ≤ 60% and complete readings. One scoped test may run alone until it exits. The normal hold stays in place. |
+| Ordinary first slot | Heavy and medium commands need at least 8 GiB of available memory, with no extra five-minute wait. Below 8 GiB, block all new tasks and trigger a recovery hold. |
+| Service and VM startup | Still requires 14 GiB. Below 12 GiB, trigger a recovery hold. Recovery time is tracked separately from ordinary commands. |
+| Load protection | Trigger a hold when average CPU reaches 70% or the busiest physical disk averages at least 95% busy over 15 seconds. |
+| Recover | CPU ≤ 60% and memory at or above the applicable start threshold for 30 consecutive seconds. If disk protection was triggered, the busiest disk must also be ≤ 80%. |
+| Alternative for the first slot | If no task is running and the queue head has waited at least 5 minutes, its last 40 seconds must include 30 seconds at CPU ≤ 60%, including the last 10 uninterrupted. Throughout: CPU < 70%, memory at or above the applicable start threshold, busiest disk ≤ 80%, no missing samples. This never opens a second slot. |
 | Open a second slot | 15-second CPU ≤ 45%, busiest disk ≤ 60%, available memory ≥ 18 GiB for 30 consecutive seconds; only one heavy plus one medium, or two medium, in different projects and with approval for this run |
 
 - **What is protected**: only newly started tasks; existing load is never ended. System suspend or interrupted sampling does not count toward the stability time.
 - **When a slot is released**: heavy and medium tasks hold their slot until the command exits; only long-running services hold it for the startup window, 15 seconds at most.
 - **Head-of-queue yield**: when the first heavy task in the queue is blocked by another heavy task or a project conflict, the next eligible medium task may run once ahead of it. The heavy task keeps its place and yields at most once.
-- **Low-memory yield**: only a single explicit target in a known project qualifies (unittest, pytest, `node --test`, Jest, non-watch Vitest or single-package `go test`). `--medium`, script names and type checks are not sufficient. A test may pass consecutive heavy tasks from other projects. Each gives way only once across both rules. The same project, an unknown project, another medium task, a service or a VM startup blocks the pass.
 - **Re-check before admitting**: the launching process, working directory, Git branch and HEAD, and executable are verified again. If any changed while queued, the task is refused and not retried automatically.
 - **Queue contention**: before admission, the CLI retries the same request on a busy or locked database up to twice in a row, 2 seconds apart. It never replays a launched command.
 - **Process and tool limits**: managed process trees get a Windows CPU rate limit (40000 ÷ logical processors, capped at 100%). Direct calls to Go, Cargo, Gradle, CMake and Ninja are limited to 4 ways; Vitest and Jest to 2 workers. When they are called indirectly through a script, check the script's own parallelism settings separately.
@@ -146,7 +144,7 @@ Hook configuration fields differ between clients; point the command to `node <re
 ## Optional integrations
 
 - **[Argus](https://github.com/Ray-lea/Argus)**: `status --panel` prefers Argus's read-only channel for its readings; when Argus is not installed, the channel is busy or the version does not match, it falls back to Windows automatically. The readings are for display only and never take part in admission decisions.
-- **Herdr**: cross-session pairing needs Herdr's `hc` to provide the terminal identity (environment variable `HC_TERMINAL_ID`). Without Herdr there is no `pairWith`, and tasks still run one at a time, including low-memory yields.
+- **Herdr**: cross-session pairing needs Herdr's `hc` to provide the terminal identity (environment variable `HC_TERMINAL_ID`). Without Herdr there is no `pairWith`, and tasks run one at a time.
 - **agent-avd**: put agent-avd in a sibling directory of this repo and set `AGENT_GUARD_AVD` to the device name; only then does `status --panel` include that emulator's screen occupancy and boot queue. Nothing is read when it is not set.
 
 ## Status and data
@@ -162,8 +160,7 @@ Hook configuration fields differ between clients; point the command to `node <re
 | `waitSeconds` / `runSeconds` | Seconds waited before entry / seconds run so far. |
 | `aheadSeconds` / `resourceSeconds` | Time waiting behind other tasks / time waiting at the front for resources. Older requests may omit these fields. |
 | `recovery` / `lastBreak` | When held, the queue head can report its recovery window, total qualifying seconds, consecutive seconds at the end, and the last interruption. |
-| `soloMedium` | A medium task started under the 12 GiB rule and holds the only slot until it exits. |
-| `lowMemoryTest` | When `true`, this test was admitted under the low-memory rule and cannot share its slot. |
+| `soloMedium`, `lowMemoryTest` | Only tasks admitted under the old low-memory exceptions retain these exclusive-slot flags. |
 | `owner` | Terminal or process label, **not a credential**. |
 | `availableGiB` | Available physical memory right now, in GiB. |
 | `cpu15s` / `disk15s` | 15-second average CPU / average busy time of the busiest physical disk. Empty when there is no valid sample. |
