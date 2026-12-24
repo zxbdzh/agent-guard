@@ -27,7 +27,7 @@ class ExtendedLimits(c.Structure):
 
 def job_usage(ticket):
     # 启动和退出的瞬间作业可能不存在；只查询该名额的作业，不用 PID 猜归属。
-    handle = c.c_void_p(win.OpenJobObjectW(4, False, job_name(ticket['id'])))
+    handle = c.c_void_p(win.OpenJobObjectW(4, False, job_name(ticket.get('job', ticket['id']))))
     if not handle:
         return None
     try:

@@ -281,7 +281,7 @@ def inherited_slot(ticket_id, medium, path=DB):
     if not re.fullmatch('[a-f0-9]{32}', ticket_id):
         raise ValueError('受管标记无效，请从原终端检查任务')
     with transaction(path) as state:
-        item = next((q for q in state['queue'] if q['id'] == ticket_id and q['running']), None)
+        item = next((q for q in state['queue'] if q.get('job', q['id']) == ticket_id and q['running']), None)
         if item is None:
             return False  # 中量服务早已归还名额，后续构建需要重新排队。
         job = c.c_void_p(win.OpenJobObjectW(4, False, job_name(ticket_id)))
@@ -344,6 +344,8 @@ def conflict(active, item):
         return '虚拟机启动期间单独运行'
     if 'service' in (category(active), category(item)):
         return '服务启动期间单独运行'
+    if any(q.get('activity') in ('dev-build', 'rebuild') for q in (active, item)):
+        return '开发编译期间单独运行'
     if not active.get('project'):
         return '运行项和本项归属不明，单独运行' if not item.get('project') else '运行项归属不明，单独运行'
     if not item.get('project'):
@@ -374,7 +376,8 @@ def candidate(queue):
                 break
             if category(item) == 'medium' and not conflict(active, item):
                 return item, waiting[:index]
-            if category(item) != 'heavy' or not known_scope(item) or not conflict(active, item):
+            if (category(item) != 'heavy' or item.get('activity') in ('dev-build', 'rebuild')
+                    or not known_scope(item) or not conflict(active, item)):
                 break
     return first, []
 
@@ -589,10 +592,12 @@ class Ticket:
         self.admitted = True
         return ''
 
-    def track(self, pid):
+    def track(self, pid, *, job=None):
         # 启动器意外退出后，只要实际构建进程还活着，就不把名额交给下一项。
         with transaction(self.path) as state:
             item = next(q for q in state['queue'] if q['id'] == self.id)
+            if job:
+                item['job'] = job  # 重编译有独立申请号，进程树仍属于启动时的 Windows 作业。
             child = identity(pid)
             if child:
                 item['owners'].append(child)

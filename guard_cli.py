@@ -10,13 +10,14 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_guard import NOTICE, Ticket, check, identity, inherited_slot, job_name, pair_request, status, win
 import guard_scope as scope
 import guard_usage
-
+import guard_mygo
 
 def cap_job(ticket_id):
     # 只把本次启动器和它新建的进程树放进 Windows 作业，不修改终端、Agent 或全机环境。
@@ -151,10 +152,12 @@ def validate(args):
         raise ValueError('批处理参数含命令解释符；请改用可执行文件直接传参')
 
 
-def wait_for_turn(ticket, parent):
+def wait_for_turn(ticket, parent, child=None):
     announced = reminded = False
     lock_retries = 0
     while True:
+        if child is not None and child.poll() is not None:
+            return
         if parent is not None and identity(parent[0]) != parent:
             raise ValueError('发起任务的进程已退出，取消排队')
         try:
@@ -362,6 +365,8 @@ def activity(argv, group):
     if group == 'service':
         return 'service'
     words = [Path(argv[0]).stem.lower(), *(a.lower() for a in argv[1:])]
+    if guard_mygo.desktop(argv):
+        return 'dev-build'
     if group == 'medium' and any(a in ('tsc','vue-tsc','typecheck','type-check') for a in words) and '--noemit' in words:
         return 'check'
     if any(re.fullmatch(r'(?:.*:)?(?:package\w*|assemble\w*|bundle\w*|dist|pack|electron-builder|pyinstaller)', a) for a in words):
@@ -491,10 +496,10 @@ def run(argv, medium=False, service=False):
     target = target_state(argv)
     project = project_keys(argv, evidence)
     ticket = Ticket('medium:' + kind if medium else kind, project=project, activity=evidence.activity,
-                    service=group == 'service', requester=requester(parent=True) if project else None)
+                    service=group == 'service', requester=requester(parent=True) if project and evidence.activity != 'dev-build' else None)
     ticket.source = evidence.source
     # 外部守护进程和长期服务无法按单个作业归因；工作区、入口或任务定义改变后不借用旧样本。
-    if (project and group != 'service' and evidence.source != '范围未知'
+    if (project and group != 'service' and evidence.activity != 'dev-build' and evidence.source != '范围未知'
             and kind != 'gradle' and Path(argv[0]).stem.lower() not in ('dotnet', 'msbuild')):
         ticket.profile = scope.digest([project, str(Path.cwd()), evidence.activity, evidence.definition,
                                        executable.st_mtime_ns, str(target)])
@@ -504,7 +509,22 @@ def run(argv, medium=False, service=False):
                     and os.path.samestat(directory, Path.cwd().stat()) and target_state(argv) == target
                     and workspace()[1] == head)
         ticket.review = scope.Review(evidence, verify)
-    child = job = None
+
+    def reacquire(next_ticket, proc):
+        # 监听期间允许正常提交，排队期间仍要确认目录、版本和入口没有被换掉。
+        before, version = workspace()
+        wait_for_turn(next_ticket, parent, proc)
+        if proc.poll() is not None:
+            return
+        after, latest = workspace()
+        current = Path(args[0]).stat()
+        if (not os.path.samestat(directory, before) or not os.path.samestat(directory, after)
+                or version != latest or project_keys(argv, evidence) != project
+                or not os.path.samestat(current, executable) or current.st_mtime_ns != executable.st_mtime_ns
+                or current.st_size != executable.st_size or identity(parent[0]) != parent):
+            raise ValueError('重编译排队期间项目、入口或发起进程变化，请重新启动开发服务')
+
+    child = job = session = None
     try:
         wait_for_turn(ticket, parent)
         current = Path(args[0]).stat()
@@ -518,8 +538,16 @@ def run(argv, medium=False, service=False):
         job, rate = cap_job(ticket.id)
         env['AGENT_GUARD_RUNNING'] = ticket.id
         print(f'[agent-guard] 已放行 {kind}，新进程树 CPU 上限 {rate/100:g}%', file=sys.stderr, flush=True)
+        if evidence.activity == 'dev-build':
+            session = tempfile.TemporaryDirectory(prefix='agent-guard-', ignore_cleanup_errors=True)
+            if not guard_mygo.prepare(args, env, Path(session.name)):
+                print('[agent-guard] 无法核实开发编译入口，保留名额至进程结束', file=sys.stderr)
+                session.cleanup()
+                session = None
         child = subprocess.Popen(args, env=env)
         ticket.track(child.pid)
+        if session:
+            return guard_mygo.supervise(child, ticket, Path(session.name), reacquire)
         if group == 'service':
             # 开发服务不能终身占有重任务名额；错开启动高峰，CPU 限制仍随进程树生效。
             try:
@@ -528,6 +556,8 @@ def run(argv, medium=False, service=False):
                 ticket.close()
         return guard_usage.measure(child, win, job, ticket)
     finally:
+        if session:
+            session.cleanup()
         if job:
             win.CloseHandle(job)
         # Ctrl+C 时让子进程按自身规则退出，不强杀，不为仍在运行的构建提前释放名额。

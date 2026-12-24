@@ -25,6 +25,7 @@ function classify(words, depth) {
       (bin === 'emulator' && args.some(v=>v==='-avd'||v.startsWith('@'))) ||
       (bin === 'virtualboxvm' && args.includes('--startvm'))) return vm;
   const has = pattern => args.some(v => pattern.test(v));
+  if (bin === 'go' && args[0] === 'tool' && args[1] === 'mygo' && args[2] === 'dev') return ordinary;
   if (bin === 'go' && has(/^(build|test|install|generate|vet)$/)) return ordinary;
   if (bin === 'cargo' && has(/^(build|b|test|t|run|r|check|c|bench|clippy|install|doc|nextest|tauri)$/)) return ordinary;
   if (bin === 'cmake' && has(/^(--build|--install|--workflow)$/)) return ordinary;

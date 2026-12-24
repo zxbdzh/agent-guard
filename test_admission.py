@@ -645,6 +645,117 @@ class Admission(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.decide(b, a)
 
+    def test_dev_build_releases_and_requeues_every_round(self):
+        from subprocess import TimeoutExpired
+        from unittest.mock import Mock
+        dev = cli.guard_mygo
+        command = ['go', 'tool', 'mygo', 'dev', '-background']
+        evidence = cli.identify(command, True)
+        self.assertEqual((evidence.category, evidence.activity), ('heavy', 'dev-build'))
+        with self.assertRaises(ValueError):
+            cli.identify(command, False, True)
+        self.assertFalse(dev.desktop(command + ['-web']))
+        first = self.ticket('A', 'go')
+        first.activity = evidence.activity
+        self.assertTrue(first.poll())
+        self.assertEqual(self.advance(first, 15), 15)
+        folder = self.db.parent
+        (folder / 'active').touch()
+        child = Mock(pid=os.getpid())
+        child.poll.return_value = None
+        queued = self.ticket('B')
+        self.assertIn('开发编译', queued.poll())
+        rounds = []
+
+        def acquire(ticket, proc):
+            self.assertIs(proc, child)
+            self.assertFalse((folder / 'permit').exists())
+            self.assertEqual(ticket.activity, 'rebuild')
+            self.assertEqual(ticket.project, first.project)
+            if not rounds:
+                self.assertFalse(queued.poll())  # 首轮即使编译失败，其他任务也能在监听时启动。
+                self.assertTrue(ticket.poll())
+                self.assertEqual([x['ref'] for x in g.status(self.db)['tasks']], [queued.id, ticket.id])
+                queued.close()
+            self.assertFalse(ticket.poll())
+            rounds.append(ticket.id)
+
+        def wait(timeout):
+            if rounds:
+                (folder / 'permit').rename(folder / 'active')
+                with g.transaction(self.db) as state:
+                    current, = state['queue']
+                    self.assertEqual((current['id'], current['job']), (rounds[-1], first.id))
+                with patch('guard_panel.win.OpenJobObjectW', return_value=0) as opened:
+                    cli_panel.job_usage(current)
+                    self.assertEqual(opened.call_args.args[2], g.job_name(first.id))
+            (folder / 'active').rename(folder / 'idle')
+            if len(rounds) < 2:
+                (folder / 'idle').rename(folder / 'request')  # 连续保存，启动器可能看不到中间的 idle。
+            else:
+                child.wait.side_effect = None
+                child.wait.return_value = 7
+            raise TimeoutExpired('fixture', timeout)
+
+        import guard_panel as cli_panel
+        child.wait.side_effect = wait
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(dev.supervise(child, first, folder, acquire), 7)
+        self.assertEqual(len(set([first.id, *rounds])), 3)
+        self.assertEqual(g.status(self.db)['tasks'], [])
+
+    def test_rebuild_wait_stops_on_exit_without_launching_or_yielding(self):
+        from subprocess import TimeoutExpired
+        from unittest.mock import Mock
+        first = self.start()
+        self.db.with_name('request').touch()
+        child = Mock()
+        child.poll.return_value = None
+        child.wait.side_effect = [TimeoutExpired('fixture', 1), 0]
+        other = self.ticket('B', 'go')
+        other.poll()
+        def acquire(next_ticket, proc):
+            self.assertFalse(other.poll())
+            self.assertTrue(next_ticket.poll())
+            later = self.ticket('C')
+            later.poll()
+            self.advance(later, 60)
+            self.assertNotIn('pairWith', g.status(self.db)['tasks'][-1])
+            later.close()
+            proc.poll.return_value = 0
+            with patch.object(next_ticket, 'poll', side_effect=AssertionError):
+                cli.wait_for_turn(next_ticket, None, proc)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.guard_mygo.supervise(child, first, self.db.parent, acquire), 0)
+        self.assertEqual([q['ref'] for q in g.status(self.db)['tasks']], [other.id])
+        self.assertFalse(self.db.with_name('permit').exists())
+
+    def test_dev_overlay_is_local_and_requires_a_known_loop(self):
+        dev = cli.guard_mygo
+        root = self.db.parent
+        src = root / 'tool' / 'dev.go'
+        src.parent.mkdir()
+        code = '\n'.join((dev._INIT, 'func (s *devSession) run(', 'building, pending, restart, changed = true',
+                          dev._BEGIN, dev._END, 'case r := <-results:', 'if pending {'))
+        src.write_text(code)
+        argv = ['go', 'tool', 'mygo', 'dev']
+        env = {}
+        entry = f'github.com/egoist/mygo/cmd/mygo true {src.parent}'
+        self.assertIsNone(dev.instrument(code + '\n' + dev._BEGIN))
+        self.assertIsNone(dev.instrument(code.replace(dev._END, 'different')))
+        for bad in (entry.replace('true', 'false'), entry + '\nx/mygo true other'):
+            with patch.object(dev.subprocess, 'check_output', side_effect=['-overlay', '', bad]):
+                self.assertFalse(dev.prepare(argv, env, root))
+        with patch.object(dev.subprocess, 'check_output', side_effect=['-overlay', '-overlay=user.json']):
+            self.assertFalse(dev.prepare(argv, env, root))
+        self.assertEqual((argv, env), (['go', 'tool', 'mygo', 'dev'], {}))
+        with patch.object(dev.subprocess, 'check_output', side_effect=['-overlay', '', entry]):
+            self.assertTrue(dev.prepare(argv, env, root))
+        self.assertEqual(src.read_text(), code)
+        self.assertTrue(argv[2].startswith('-overlay='))
+        self.assertEqual(json.loads((root / 'overlay.json').read_text())['Replace'], {str(src): str(root / 'dev.go')})
+        self.assertTrue((root / 'permit').is_file())
+
     def test_command_scope_and_service_boundary(self):
         for command, medium, expected in [(['go','test','./pkg'],False,'medium'),
                 (['npm','run','dev'],True,'service'), (['python','-m','pytest','test_a.py'],False,'medium'),
