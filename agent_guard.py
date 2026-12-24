@@ -223,6 +223,9 @@ def observe(state, point):
         history[-1][3] = min(history[-1][3], free)
         missing = (len(point) < 5 or not point[4] or len(history[-1]) < 5
                    or point[4].keys() != history[-1][4].keys())
+        # 合并采样保留最低内存，但任何一次回到启动线，都应立即停止让行。
+        if missing or free >= STARTUP_FREE:
+            state['backfillLoad'] = False
         if missing or free < PAIR_FREE:
             state.pop('pairSince', None)
         if head and head.get('recoveryPoints') and (missing or free < minimum):
@@ -259,6 +262,9 @@ def observe(state, point):
         if not 0 <= cpu <= 100:
             cpu = None
     state['cpu'] = round(cpu, 1) if cpu is not None else None
+    # 用未取整的负载判断单跑，避免把刚越线的值当成达标。
+    state['backfillLoad'] = (complete and disk is not None and disk <= DISK_COOL
+                             and cpu is not None and cpu <= COOL)
     for gate, low, high in gates:
         update_gate(gate, low, high, now - start, now, cpu, free, disk)
     if head and active.get('held'):
@@ -337,7 +343,7 @@ def known_scope(item):
 
 def conflict(active, item):
     if active.get('soloMedium'):
-        return '低内存放行的中量任务须单独运行'
+        return '启动项等待期间放行的中量任务须单独运行'
     if active.get('lowMemoryTest'):
         return '低内存放行的局部测试须单独运行'
     if 'exclusive' in (category(active), category(item)):
@@ -382,12 +388,15 @@ def candidate(queue):
     return first, []
 
 
-def review_peer(queue, item):
-    # 只在一项运行、另一项确实排队时复核，绑定这对申请，绝不沿用到下一对。
+def review_peer(state, item):
+    # 绑定实际阻塞的这对申请，队首或运行项改变后不沿用答复。
+    queue = state['queue']
     if not item.get('project') or item.get('peer') or category(item) != 'heavy':
         return None
     running = [q for q in queue if q['running']]
-    if len(running) != 1 or category(running[0]) in ('exclusive', 'service'):
+    if not running:
+        return queue[0]['id'] if backfill(state, review=True) is item else None
+    if len(running) != 1 or running[0].get('soloMedium') or category(running[0]) in ('exclusive', 'service'):
         return None
     active = running[0]
     if item is active:
@@ -437,6 +446,31 @@ def can_ask(state, now, free):
     return (free >= PAIR_FREE and samples and 0 <= now - samples[-1][0] <= 6
             and not pair_blocker(state))
 
+def backfill(state, *, review=False):
+    """仅在启动项独自等内存时借出首个名额，不改变并行候选和确认规则。"""
+    head = head_waiter(state)
+    if (not head or not is_startup(head) or head['frontAt'] is None or not state.get('samples')
+            or not state.get('backfillLoad') or any(q['running'] for q in state['queue'])
+            or state.get('ordinary', {}).get('reason') != ''):
+        return None
+    now, _, _, free = state['samples'][-1][:4]
+    # 每次单跑结束都留一整段恢复时间。达到启动线时，即使还在恢复也优先等队首。
+    if not FIRST_FREE <= free < STARTUP_FREE or now - head['frontAt'] < RECOVERY:
+        return None
+    seen = set()
+    for q in state['queue']:
+        project = q.get('project') or ()
+        if project and seen.isdisjoint(project) and not q.get('peer'):
+            if review and category(q) == 'heavy' and q.get('source') == '自定义检查待识别':
+                return q
+            if (category(q) == 'medium' and known_scope(q)
+                    and (q.get('activity') in ('check', 'test', 'build') or q.get('source') == '指定包检查')):
+                return q
+        # 不把同一工程的检查移到它先前的构建或服务之前。
+        seen.update(project)
+    return None
+
+
 def waiting_reason(state, item, recent=True):
     queue = state['queue']
     running = [q for q in queue if q['running']]
@@ -460,6 +494,8 @@ def waiting_reason(state, item, recent=True):
         if item.get('decision') != 'allow':
             return '按顺序单独跑'
     elif chosen is not item:
+        if recent and backfill(state) is item:
+            return ''
         return '按顺序等待前面的任务'
     if not recent:
         return '等待新的负载读数'
@@ -522,10 +558,10 @@ class Ticket:
             self.review.start(self.review_peer)
         return why
 
-    def _review(self, queue, item, verdict):
+    def _review(self, state, item, verdict):
         if verdict is None:
-            return review_peer(queue, item) if not self.review.peer else None
-        if not verdict or review_peer(queue, item) != self.review.peer:
+            return review_peer(state, item) if not self.review.peer else None
+        if not verdict or review_peer(state, item) != self.review.peer:
             item['source'] = '范围未知'
         elif self.review.candidate == 'single-check':
             item.update(kind='medium:' + self.kind, activity='check', source='模型建议，已核实单项目检查')
@@ -547,7 +583,7 @@ class Ticket:
                 item = next((q for q in queue if q['id'] == self.id and q['running']), None)
                 if not item:
                     return
-                peer = self._review(queue, item, verdict)
+                peer = self._review(state, item, verdict)
             self.review.start(peer)
         except (OSError, sqlite3.Error):
             pass  # 识别失败不能打断已运行的进程或释放名额。
@@ -572,7 +608,7 @@ class Ticket:
             observe(state, point)
             item = next(q for q in queue if q['id'] == self.id)
             if self.review:
-                self.review_peer = self._review(queue, item, verdict)
+                self.review_peer = self._review(state, item, verdict)
             reason = waiting_reason(state, item)
             if reason:
                 first = queue[0]
@@ -580,7 +616,16 @@ class Ticket:
                     return f'前面有 {first["kind"]} ({first["owner"]})：{reason}'
                 return reason
             _, earlier = candidate(queue)
-            if earlier:
+            if not queue[0]['running'] and item is not queue[0]:
+                # 同一写事务内，只有通过单跑检查的任务能走到这里。暂停队首的资源等待计时。
+                head = queue[0]
+                head['priorResource'] = head.get('priorResource', 0) + max(0, point[0] - head['frontAt'])
+                head['frontAt'] = None
+                head.pop('recoveryPoints', None)
+                item['soloMedium'] = True
+                queue.remove(item)
+                queue.insert(0, item)
+            elif earlier:
                 # 真正取得第二名额才消费让行次数，运行项排在等待项之前。
                 for skipped in earlier:
                     skipped['yielded'] = True

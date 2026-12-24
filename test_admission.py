@@ -177,6 +177,64 @@ class Admission(unittest.TestCase):
                 self.assertEqual(self.advance(startup, 405), 400)
                 startup.close()
 
+    def test_idle_startup_leaves_one_serial_slot_between_rechecks(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t):
+            self.free = 12.1
+            head, large = self.ticket(None, 'avd'), self.ticket('A', 'build')
+            same, small, later = self.ticket('A'), self.ticket('B'), self.ticket('C')
+            for job in (same, small, later):
+                job.activity = 'test'
+            for job in (head, large, same, small, later):
+                self.assertTrue(job.poll())
+            self.assertIsNone(self.advance(small, 25))
+            self.t = 30
+            self.assertTrue(later.poll())
+            view = g.status(self.db)
+            self.assertEqual([i for i, row in enumerate(view['tasks']) if not row['waitReason']], [3])
+            self.assertEqual(view['readyTasks'], 1)
+            self.assertFalse(small.poll())
+            self.assertTrue(g.status(self.db)['tasks'][0]['soloMedium'])
+            self.assertFalse(any('pairWith' in q for q in g.status(self.db)['tasks']))
+            self.assertTrue(head.poll())
+            self.t = 35
+            small.close()
+            self.assertIsNone(self.advance(later, 60))
+            self.assertFalse(large.admitted)
+            self.assertEqual(self.advance(later, 65), 65)
+            later.close()
+            rows = g.status(self.db)['tasks']
+            self.assertEqual([row['ref'] for row in rows], [head.id, large.id, same.id])
+            self.assertEqual((rows[0]['resourceSeconds'], rows[0]['aheadSeconds']), (60, 5))
+            self.free = 14
+            self.assertIsNone(self.advance(same, 100))
+            self.assertFalse(head.poll())
+
+    def test_startup_backfill_requires_safe_load_and_a_verified_medium(self):
+        for kind in ('virtualbox', 'medium:build'):
+            head = dict(kind=kind, service=kind.startswith('medium:'), running=False, since=0, frontAt=0)
+            small = dict(kind='medium:go', project=['B'], source='命令范围', activity='test', running=False)
+            state = dict(queue=[head, small])
+            for t in range(0, 31, 5):
+                g.observe(state, [t, 60*t, 100*t, 8, {'0': [50*t, 100*t]}])
+            self.assertFalse(g.waiting_reason(state, small))
+            self.assertTrue(g.waiting_reason(state, small, recent=False))
+            with patch.dict(small, activity='command', source='指定包检查'):
+                self.assertFalse(g.waiting_reason(state, small))
+            for change in (dict(kind='build'), dict(service=True), dict(kind='avd'), dict(source='范围未知'),
+                           dict(project=None), dict(activity='package'), dict(activity='rebuild')):
+                with patch.dict(small, change):
+                    self.assertTrue(g.waiting_reason(state, small), change)
+            for cpu, disk, free in ((61, 40, 9), (40, 81, 9), (40, None, 9), (40, 50, 14), (40, 50, 7.99)):
+                blocked = dict(queue=[head, small])
+                for t in range(0, 31, 5):
+                    counters = {} if disk is None else {'0': [(100-disk)*t, 100*t]}
+                    g.observe(blocked, [t, (100-cpu)*t, 100*t, free, counters])
+                self.assertTrue(g.waiting_reason(blocked, small), (cpu, disk, free))
+            g.observe(state, [30.05, 1803, 3005, 14, {'0': [1502, 3005]}])
+            self.assertTrue(g.waiting_reason(state, small))
+            g.observe(state, [30.1, 1806, 3010, 7.99, {'0': [1505, 3010]}])
+            self.assertTrue(g.waiting_reason(state, small))
+
     def test_cancelled_startup_only_keeps_shared_load_blockers(self):
         for cpu in (45, 70):
             startup = dict(kind='avd', running=False, since=0, frontAt=0)
@@ -468,6 +526,59 @@ class Admission(unittest.TestCase):
                 with g.transaction(self.db) as state:
                     state.clear()
                     state.update(queue=[])
+
+    def test_startup_requests_one_useful_hint_and_rechecks_the_front(self):
+        for change in ('none', 'head', 'memory', 'evidence'):
+            with self.subTest(change=change), patch('agent_guard.time.monotonic', lambda: self.t), \
+                    patch('guard_scope.threading.Thread') as thread:
+                self.db = self.db.with_name(change + '.db')
+                self.t, self.free = 0, 12
+                head = self.ticket(None, 'avd')
+                self.assertTrue(head.poll())
+                calls = []
+                def suggest(summary, timeout):
+                    with g.transaction(self.db):
+                        calls.append(summary)
+                    return {'candidate': 'single-check'}
+                check = self.review_ticket(suggest, verify=lambda: change != 'evidence')
+                later = self.review_ticket(suggest, project='C')
+                self.assertIsNone(self.advance(check, 25))
+                thread.assert_not_called()
+                self.t = 30
+                self.assertTrue(check.poll())
+                self.assertTrue(later.poll())
+                self.assertTrue(check.poll())
+                thread.assert_called_once()
+                thread.call_args.kwargs['target']()
+                self.assertNotIn('private-name', str(calls))
+                if change == 'head':
+                    head.close()
+                if change == 'memory':
+                    self.free, self.t = 14, 35
+                check.poll()
+                row = next(r for r in g.status(self.db)['tasks'] if r['ref'] == check.id)
+                self.assertEqual(row['category'], 'medium' if change == 'none' else 'heavy')
+                self.assertEqual(bool(row.get('soloMedium')), change == 'none')
+                self.assertNotIn('pairWith', row)
+                self.assertEqual(len(calls), 1)
+
+    def test_startup_review_never_blocks_a_verified_solo_or_grants_a_pair(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t), patch('guard_scope.threading.Thread') as thread:
+            self.free = 12
+            head = self.ticket(None, 'avd')
+            head.poll()
+            check = self.review_ticket(lambda *_: {'candidate': 'single-check'})
+            test = self.ticket('C')
+            test.activity = 'test'
+            self.assertIsNone(self.advance(check, 30))
+            thread.assert_called_once()
+            self.assertFalse(test.poll())
+            thread.call_args.kwargs['target']()
+            self.assertTrue(check.poll())
+            rows = g.status(self.db)['tasks']
+            self.assertTrue(rows[0]['soloMedium'])
+            self.assertEqual(rows[-1]['category'], 'heavy')
+            self.assertFalse(any('pairWith' in row for row in rows))
 
     def test_model_rechecks_without_queue_lock_cannot_grant_or_leak(self):
         self.free = 15
