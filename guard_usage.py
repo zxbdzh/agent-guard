@@ -60,28 +60,25 @@ def record(path, key, peak, duration, good, now):
 
 def measure(child, win, job, ticket):
     measuring = job and ticket.profile
-    if not measuring and not ticket.review:
-        return child.wait()
     peak = count = 0
     good = True
     start = last = time.monotonic()
     while True:
+        # 识别可能在排队时已经结束。只有采样或复核仍需进行时才定时唤醒。
+        if not measuring and (not ticket.review or ticket.review.finished):
+            return child.wait()
         try:
             code = child.wait(timeout=1)
             break
         except subprocess.TimeoutExpired:
             ticket.review_running()
             if not measuring:
-                if not ticket.review or ticket.review.finished:
-                    return child.wait()
                 continue
             now = time.monotonic()
             try:
                 value = resident_mib(win, job, os.getpid())
             except (AttributeError, OSError):
                 measuring = False
-                if not ticket.review or ticket.review.finished:
-                    return child.wait()
                 continue
             good = good and bool(value) and now - last <= 3
             peak = max(peak, value or 0)

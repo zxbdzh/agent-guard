@@ -347,6 +347,15 @@ class Admission(unittest.TestCase):
         item.review = cli.scope.Review(evidence, verify, suggest)
         return item
 
+    def test_review_completed_before_launch_waits_without_polling(self):
+        from unittest.mock import Mock
+        ticket = self.review_ticket(lambda *_: None)
+        ticket.review.finished = True
+        child = Mock()
+        child.wait.return_value = 7
+        self.assertEqual(cli.guard_usage.measure(child, None, None, ticket), 7)
+        child.wait.assert_called_once_with()
+
     def test_running_custom_check_rechecks_when_blocking_the_front(self):
         from subprocess import TimeoutExpired
         from unittest.mock import Mock
@@ -948,6 +957,7 @@ class Admission(unittest.TestCase):
               patch('guard_cli.cap_job', return_value=(None,1250)), patch('guard_cli.workspace', return_value=(Path.cwd().stat(),None)),
               patch('guard_cli.project_keys', return_value=None), patch('guard_cli.subprocess.Popen') as spawn,
               redirect_stderr(io.StringIO())):
+            ticket.return_value.review = None
             spawn.return_value.wait.return_value = 7
             self.assertEqual(cli.run([sys.executable,'-m','pytest','test_a.py'], medium=True), 7)
             spawn.return_value.wait.assert_called_once_with()

@@ -251,6 +251,7 @@ class GuardTests(unittest.TestCase):
     def test_service_returns_startup_slot_without_killing_service(self):
         self.enterContext(patch('guard_cli.workspace', return_value=(Path.cwd().stat(), None)))
         ticket = self.enterContext(patch('guard_cli.Ticket')).return_value
+        ticket.review = None
         proc = self.enterContext(patch('guard_cli.subprocess.Popen')).return_value
         self.enterContext(patch('guard_cli.cap_job', return_value=(None, 1250)))
         self.enterContext(patch('guard_cli.wait_for_turn'))
