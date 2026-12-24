@@ -1280,6 +1280,48 @@ class Admission(unittest.TestCase):
             u.record(path, 'changed', 12, 7, True, 122 + u.TTL)
             self.assertEqual(db.execute('SELECT count(*) FROM usage').fetchone()[0], 1)
 
+    def test_cpu_history_migrates_without_guessing_old_or_bad_samples(self):
+        from contextlib import closing
+        u = cli.guard_usage
+        path = self.db.with_suffix('.usage.db')
+        with closing(u.sqlite3.connect(path)) as db:
+            db.execute('CREATE TABLE usage(profile TEXT, stamp INTEGER, peak INTEGER, seconds INTEGER, good INTEGER)')
+            db.executemany("INSERT INTO usage VALUES ('a', ?, 100, 3, 1)", [(i,) for i in range(5)])
+            db.commit()
+            self.assertEqual(u.summary(db, 'a', 12), dict(samples=5, minimum=5, peakMiB=100, maxSeconds=3))
+            for i in range(4):
+                u.record(path, 'a', 1024, 60, True, 5+i, 7.5)
+            u.record(path, 'a', 5000, 700, False, 9, 90)
+            self.assertNotIn('peakCpuPct', u.summary(db, 'a', 12))
+            u.record(path, 'a', 1024, 60, True, 10, 10)
+            self.assertEqual(u.summary(db, 'a', 12), dict(samples=10, minimum=5, peakMiB=1024, maxSeconds=60,
+                                                           peakCpuPct=10, assessment='历史负载较低'))
+            u.record(path, 'a', 350, 10, True, 11, 12)
+            self.assertEqual(u.summary(db, 'a', 12)['assessment'], '历史负载需留意')
+            # 旧版启动器与新版交错结束，仍能按五列写入，且不会借用其他样本的 CPU。
+            db.execute("INSERT INTO usage VALUES ('b', 12, 101, 4, 1)")
+            self.assertEqual(u.summary(db, 'b', 12), dict(samples=1, minimum=5))
+            db.execute("DELETE FROM usage WHERE profile='a'")
+            self.assertEqual(db.execute('SELECT count(*) FROM usage_cpu').fetchone()[0], 0)
+
+    def test_cpu_peak_is_normalized_to_machine_capacity(self):
+        from unittest.mock import Mock
+        from subprocess import TimeoutExpired
+        u = cli.guard_usage
+        ticket = self.ticket('A')
+        ticket.profile = 'opaque'
+        for samples, expected in [([5, 5.5, 5.75, 6, 6], 12.5), ([5, 5.5, None, 6, 6], None),
+                                  ([5, 5, 5, 5, 6], 50), ([5, 5, 5, 5, None], None)]:
+            child = Mock()
+            child.wait.side_effect = [TimeoutExpired('fixture', 1)] * 3 + [0]
+            with (patch('guard_usage.resident_mib', side_effect=[12, 13, 14, 0]),
+                  patch('guard_usage.time.monotonic', side_effect=[1, 2, 3, 4, 4.5]),
+                  patch('guard_usage.os.cpu_count', return_value=4),
+                  patch('guard_usage.cpu_seconds', side_effect=samples), patch('guard_usage.record') as save):
+                self.assertEqual(u.measure(child, g.win, 1, ticket), 0)
+                self.assertTrue(save.call_args.args[4])
+                self.assertEqual(save.call_args.args[6], expected)
+
     def test_physical_measurement_skips_bad_samples_and_returns_child_code(self):
         from unittest.mock import Mock
         from subprocess import TimeoutExpired
@@ -1303,6 +1345,7 @@ class Admission(unittest.TestCase):
         self.assertTrue(job)
         try:
             self.assertGreater(cli.guard_usage.resident_mib(g.win, job, os.getppid()), 0)
+            self.assertIsNotNone(cli.guard_usage.cpu_seconds(g.win, job))
         finally:
             g.win.CloseHandle(job)
 

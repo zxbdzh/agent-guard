@@ -8,12 +8,7 @@ import sys
 import time
 
 from agent_guard import job_name, win
-
-
-class Accounting(c.Structure):
-    # Windows SDK: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION，时间单位与 GetSystemTimes 相同。
-    _fields_ = [('user', c.c_int64), ('kernel', c.c_int64), ('period', c.c_int64 * 2),
-                ('faults', c.c_uint32), ('total', c.c_uint32), ('active', c.c_uint32), ('ended', c.c_uint32)]
+from guard_usage import Accounting
 
 
 class ExtendedLimits(c.Structure):

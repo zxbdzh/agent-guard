@@ -513,10 +513,10 @@ def run(argv, medium=False, service=False):
                     service=group == 'service', requester=requester(parent=True) if project and evidence.activity != 'dev-build' else None)
     ticket.source = evidence.source
     # 外部守护进程和长期服务无法按单个作业归因；工作区、入口或任务定义改变后不借用旧样本。
-    if (project and group != 'service' and evidence.activity not in ('dev-build', 'dev') and evidence.source != '范围未知'
+    if ((project or evidence.hint) and group != 'service' and evidence.activity not in ('dev-build', 'dev') and evidence.source != '范围未知'
             and kind != 'gradle' and Path(argv[0]).stem.lower() not in ('dotnet', 'msbuild')):
         ticket.profile = scope.digest([project, str(Path.cwd()), evidence.activity, evidence.definition,
-                                       executable.st_mtime_ns, str(target)])
+                                       executable.st_mtime_ns, str(target), head.hex() if head else None])
     def verify():
         return (identify(argv, requested_medium, service) == evidence and project_keys(argv, evidence) == project
                 and os.path.samestat(directory, Path.cwd().stat()) and target_state(argv) == target
