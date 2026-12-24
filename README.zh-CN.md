@@ -11,8 +11,11 @@
 **Windows 本机资源保护** · 让多个 Agent 的重任务排队启动，给桌面留出余量。
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-397A58)](LICENSE) ![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D4) ![Python: 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
+[![GitHub stars](https://img.shields.io/github/stars/zxbdzh/agent-guard?color=397A58)](https://github.com/zxbdzh/agent-guard/stargazers)
 
 简体中文 | [English](README.md)
+
+[安装](#安装) · [查看等待原因](#常见问题) · [反馈与贡献](#反馈与贡献)
 
 </div>
 
@@ -190,6 +193,35 @@ python -B check_cli.py agent-guard.exe
 - **CPU 配额**：只作用于受管进程树；外部守护进程和远端执行器不保证受限。
 - **面板读数**：面板读数和放行判断不是同一个来源。面板可能显示此刻空闲，而放行看的是排队期间的采样。
 - **第二个名额**：依赖 Herdr 的终端身份核对，目前没有通用替代。
+
+## 常见问题
+
+<details>
+<summary>面板看起来很空闲，为什么还在排队？</summary>
+
+另开终端查 `agent-guard status`。`aheadSeconds` 是等前面任务的时间，`resourceSeconds` 是到队首后等资源的时间。瞬时空闲不代表已达到连续恢复条件。保留原请求，不要重复提交。
+
+</details>
+
+<details>
+<summary>安装后 PowerShell 找不到命令？</summary>
+
+安装器不修改 PATH。默认位置可直接运行 `& "$HOME\.local\bin\agent-guard.exe" status`。如果移动了仓库或更换 Python，请按[安装说明](#安装)更新入口。
+
+</details>
+
+<details>
+<summary>它会停掉已经跑起来的构建吗？</summary>
+
+不会。只有启动时接入的任务才归它管。队列为空时，也可能有别的程序正在占用资源。
+
+</details>
+
+## 反馈与贡献
+
+[反馈问题](https://github.com/zxbdzh/agent-guard/issues/new?template=bug_report.yml) · [提出建议](https://github.com/zxbdzh/agent-guard/issues/new?template=feature_request.yml) · [贡献指南](CONTRIBUTING.md)
+
+请摘录等待原因和时长，不要直接贴完整队列、命令行或本机路径。
 
 ## 文档
 

@@ -11,8 +11,11 @@
 **Local resource protection for Windows** · Queue your Agents' heavy tasks and start them when the machine has room.
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-397A58)](LICENSE) ![Platform: Windows](https://img.shields.io/badge/Platform-Windows-0078D4) ![Python: 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
+[![GitHub stars](https://img.shields.io/github/stars/zxbdzh/agent-guard?color=397A58)](https://github.com/zxbdzh/agent-guard/stargazers)
 
 English | [简体中文](README.zh-CN.md)
+
+[Install](#install) · [Why am I waiting?](#faq) · [Get involved](#get-involved)
 
 </div>
 
@@ -190,6 +193,35 @@ python -B check_cli.py agent-guard.exe
 - **CPU rate limit**: applies to managed process trees only; external daemons and remote executors are not guaranteed to be limited.
 - **Panel readings**: panel readings and admission decisions come from different sources. The panel may show idle right now while admission looks at the samples taken while the task was queued.
 - **Second slot**: depends on Herdr's terminal identity check; there is no general alternative yet.
+
+## FAQ
+
+<details>
+<summary>Why is a task still queued when the panel looks idle?</summary>
+
+Run `agent-guard status` from a second terminal. `aheadSeconds` counts time behind other work; `resourceSeconds` counts time waiting for capacity at the front. A quiet instant need not meet the recovery window. Keep the original request.
+
+</details>
+
+<details>
+<summary>Why can’t PowerShell find the command after installation?</summary>
+
+The installer leaves PATH alone. Try `& "$HOME\.local\bin\agent-guard.exe" status` for the default location. If you moved the repository or changed Python, revisit [Install](#install).
+
+</details>
+
+<details>
+<summary>Will this stop a build that is already running?</summary>
+
+No. Wrap new tasks when starting them. A process started outside the queue does not become managed just because the queue is empty.
+
+</details>
+
+## Get involved
+
+[Report a bug](https://github.com/zxbdzh/agent-guard/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/zxbdzh/agent-guard/issues/new?template=feature_request.yml) · [Contributing](CONTRIBUTING.md)
+
+Share only the wait reason and time. Omit full queue dumps, command lines and local paths.
 
 ## Docs
 

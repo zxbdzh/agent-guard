@@ -1,0 +1,27 @@
+name: "提出建议 / Feature request"
+description: "描述使用 agent-guard 时遇到的不便 / Suggest an improvement"
+body:
+  - type: markdown
+    attributes:
+      value: "公开内容 / Public · 不贴完整队列、命令行、路径或进程参数。 / No raw queue or command dumps."
+  - type: textarea
+    id: scenario
+    attributes:
+      label: "使用场景 / Use case"
+      description: "多任务同时启动时，希望哪些工作先运行？ / Which tasks compete for resources?"
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: "现在的做法 / Current workflow"
+      description: "现在怎么做，哪一步最费事？ / What do you do today, and where do you get stuck?"
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: "希望的结果 / Desired outcome"
+      description: "举一个改进后能完成的具体任务。 / Give an example of what should become possible."
+    validations:
+      required: true
