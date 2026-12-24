@@ -90,7 +90,7 @@ The table assumes the install directory is on `PATH`. Otherwise, replace `agent-
 | Preview a task | `agent-guard classify [--medium\|--service] -- program args…` | Returns `category` and `activity` without starting or queuing the command |
 | Heavy task | `agent-guard run -- program args…` | Full builds, packaging, batch tests |
 | Medium task | `agent-guard run --medium -- program args…` | Verified partial tests, incremental builds |
-| Long-running dev server | `agent-guard run --service -- program args…` | Holds a slot only for startup, 15 seconds at most |
+| Long-running dev server | `agent-guard run --service -- program args…` | Up to 15 seconds for built-in servers. Custom listeners wait for readiness and low load. |
 | Specific project | `agent-guard run --project absolute\dir [--medium\|--service] -- program args…` | Runs in the actual project directory |
 | Ask for or answer parallelism | `agent-guard pair ask\|allow\|deny waitingRef runningRef` | Only for the two tasks named this time; see [Agent integration](#agent-integration) |
 
@@ -112,7 +112,9 @@ For commands like `npm run check`, the CLI inspects `package.json` and the targe
 | Open a second slot | 15-second CPU ≤ 45%, busiest disk ≤ 60%, available memory ≥ 18 GiB for 30 consecutive seconds; only one heavy plus one medium, or two medium, in different projects and with approval for this run |
 
 - **What is protected**: only newly started tasks; existing load is never ended. System suspend or interrupted sampling does not count toward the stability time.
-- **Heavy and medium tasks** normally hold their slot until exit. Services hold a startup slot for up to 15 seconds.
+- **Heavy and medium tasks** normally hold their slot until exit. Built-in servers such as `python -m http.server` hold a startup slot for up to 15 seconds.
+- **Custom listeners** use a project-relative path, for example `agent-guard run --service -- node server.mjs`. Recognized scripts start alone under the service limits. The managed process tree must own a stable TCP listener and stay quiet for 15 seconds across process changes, CPU, I/O and memory. The guard checks the entry point again, releases the slot and leaves the service running. A load spike blocks new starts until at least five quiet seconds have passed. All other admission rules still apply.
+- **File watchers without a port** can create the file named by `AGENT_GUARD_READY_FILE` after initialization. Scripts that reference this variable use the file as their readiness signal and must also stay quiet. Without a signal the slot stays occupied. Detected build and packaging steps keep the script heavy. Queue later builds through the managed entry point.
 - For **MyGo desktop development**, run `agent-guard run -- go tool mygo dev -background` (or omit `-background`). With a supported local MyGo tool in the Go workspace, the first build holds a slot. Watching between builds uses no slot. Saving or requesting a restart queues another build, even after a failed build. Each build runs alone. A temporary Go overlay leaves project sources intact. If Go lacks overlay support, an existing overlay is in use, or the build loop cannot be verified, the slot stays occupied until exit. Restart previously launched sessions to use this behavior.
 - **One task while a startup waits for memory.** If a service, emulator or VM startup has waited alone at the front for 30 seconds with 8 to under 14 GiB available, the earliest verified medium check, test or compilation may run alone. Ordinary admission must be clear, with CPU at most 60% and the busiest disk at most 80%. Earlier requests for the same project keep priority. The startup keeps its place and gets another 30 seconds alone after each run. At 14 GiB or more, it has priority throughout recovery.
 - **Limited yield for the second slot.** If several consecutive, verified heavy tasks cannot run alongside the active task due to a category or project conflict, the first eligible medium task behind them can go first. Only taking the second slot counts as a yield for each task it passes. Each keeps its place and yields at most once. Tasks with unknown scope or ownership, service and VM startups, and other medium tasks cannot be skipped.
@@ -163,6 +165,7 @@ Hook configuration fields differ between clients; point the command to `node <re
 | Field | Meaning |
 | --- | --- |
 | `tasks` | Managed tasks in order. **An empty queue does not mean the machine has no load.** |
+| `listeners` | Custom services running without a slot, identified by `owner`. A `busy` service delays new starts. Omitted when empty. |
 | `state` | `running` means holding a slot, `queued` means waiting. |
 | `projectKnown` / `scope` / `waitReason` | Whether the project was identified, the basis for classification and the current reason for waiting. |
 | `usage.samples` / `trial` | Valid observation count and a memory estimate for display only. `remainingGiB` subtracts possible growth of the active task and the expected footprint of the candidate. It does not authorize admission. |
@@ -180,7 +183,7 @@ Every entry point shares `state/guard.db` under the repo directory. It stores th
 
 `state/guard.usage.db` keeps the last 20 observations per project and task definition within 14 days. An estimate requires at least five valid observations for each task. It uses the largest sampled process-tree working sets, discounting memory already in use by the active task. Sampling can miss short peaks and count shared pages more than once. Insufficient data yields no estimate. The 18 GiB threshold does not change.
 
-No model service is included and no data is sent by default. During a queue conflict an optional local adapter can review a waiting or running task once, with a five-second timeout. It receives fixed tool and operation names for supported custom checks, builds, packaging and development scripts. Paths, script text and project names stay local. Only a locally verified single-project check can move to the medium category. A script that compresses files or starts a server stays heavy. The scheduler starts the next task in turn without waiting for a reply. A model cannot approve parallel execution.
+No model service is included and no data is sent by default. During a queue conflict an optional local adapter can review a waiting or running task once, with a five-second timeout. It receives fixed tool and operation names for supported custom checks, builds, packaging and development scripts. Paths, script text and project names stay local. Only a locally verified single-project check can move to the medium category. Only local observations can release a listener’s slot. The scheduler starts the next task in turn without waiting for a reply. A model cannot approve parallel execution.
 
 When a startup is waiting for memory and no task is running, a custom type check can also trigger a review if it is first in line for a solo run. Only known tool and option names are sent. Script names, configuration names and paths stay local. The scheduler rechecks the queue head, load and local evidence on reply. A verified task can start without waiting for the reply.
 
