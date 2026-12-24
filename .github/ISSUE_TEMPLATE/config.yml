@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 贡献指南 / Contributing
+    url: https://github.com/zxbdzh/agent-guard/blob/main/CONTRIBUTING.md
+    about: 查看协作和验证步骤 / Read how to contribute and verify changes.

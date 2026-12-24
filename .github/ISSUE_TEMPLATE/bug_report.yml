@@ -1,0 +1,27 @@
+name: "反馈问题 / Bug"
+description: "报告 agent-guard 的异常行为 / Report unexpected behavior"
+body:
+  - type: markdown
+    attributes:
+      value: "公开内容 / Public · 不贴完整队列、命令行、路径或进程参数。 / No raw queue or command dumps."
+  - type: input
+    id: environment
+    attributes:
+      label: "版本与环境 / Environment"
+      description: "Windows、Python、接入方式 / Windows, Python and integration"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: "复现步骤 / Steps to reproduce"
+      description: "给出任务类别、排队次序和等待原因。 / Task category, queue order and wait reason."
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: "预期和实际结果 / Expected vs. actual"
+      description: "哪一步开始不同？如有报错，只摘录脱敏后的关键一行。 / Where did it diverge? Quote only a redacted error line."
+    validations:
+      required: true
