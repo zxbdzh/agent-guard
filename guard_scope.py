@@ -65,10 +65,17 @@ def inspect(argv, category, activity):
     """普通命令沿用 CLI 判定；只把能独立核对的包装命令作为单项目检查。"""
     tool = Path(argv[0]).stem.lower()
     args = argv[1:]
-    base = Scope(category, activity, '命令范围' if activity != 'command' else '范围未知', digest(argv))
+    source = '命令范围' if activity != 'command' else '范围未知'
+    if category == 'medium' and tool in ('go', 'cargo') and activity == 'command':
+        source = '指定包检查'
+    base = Scope(category, activity, source, digest(argv))
     if category == 'service':
         return base
-    package = tool in ('npm', 'pnpm', 'yarn', 'bun') and args[:1] == ['run']
+    manager = tool in ('npm', 'pnpm', 'yarn', 'bun')
+    # 简写也会执行项目脚本，不能比 run 入口少检查一次前后置任务。
+    if manager and args and args[0].lower() in ('test', 'lint', 'check', 'typecheck', 'type-check'):
+        args = ['run', *args]
+    package = manager and bool(args) and args[0].lower() in ('run', 'run-script')
     if not package and tool != 'svelte-check':
         return base
     stamps = []
@@ -80,7 +87,7 @@ def inspect(argv, category, activity):
             obj, stamp = _config('package.json')
             stamps.append(stamp)
             scripts = obj.get('scripts')
-            if (not isinstance(scripts, dict) or 'workspaces' in obj or any(
+            if (not isinstance(scripts, dict) or 'workspaces' in obj or Path('pnpm-workspace.yaml').exists() or any(
                     os.getenv(k) for k in ('npm_config_workspace', 'npm_config_workspaces',
                                            'npm_config_script_shell', 'npm_config_prefix'))):
                 raise ValueError('脚本入口不明确')

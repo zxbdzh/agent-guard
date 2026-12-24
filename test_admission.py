@@ -447,6 +447,52 @@ class Admission(unittest.TestCase):
                 scripts.pop(key)
             spawn.assert_not_called()
 
+    def test_shorthands_need_the_same_proof_and_scoped_native_checks_stay_known(self):
+        with chdir(self.db.parent):
+            Path('tsconfig.json').write_text('{}')
+            Path('package.json').write_text(json.dumps({'scripts': {
+                'test': 'npm run build', 'typecheck': 'tsc --noEmit', 'lint': 'run-all'}}))
+            for command in ('npm test', 'pnpm lint', 'yarn test', 'npm run-script test', 'npm TEST', 'pnpm LINT'):
+                evidence = cli.identify(command.split(), True)
+                self.assertEqual((evidence.category, evidence.source), ('heavy', '范围未知'), command)
+            for command in ('pnpm typecheck', 'npm run-script typecheck'):
+                self.assertEqual(cli.identify(command.split()).source, '单项目类型检查')
+            Path('pnpm-workspace.yaml').touch()
+            self.assertEqual(cli.identify(['pnpm', 'typecheck'], True).source, '范围未知')
+            for command in ('go vet ./pkg', 'cargo check -p core'):
+                evidence = cli.identify(command.split())
+                self.assertEqual(evidence.category, 'medium')
+                self.assertNotEqual(evidence.source, '范围未知')
+
+    def test_explicit_git_target_common_worktree_and_same_origin(self):
+        import subprocess
+        root = self.db.parent
+        project, copy, worktree = (root / name for name in ('src', 'copy', 'linked'))
+        def git(*args):
+            subprocess.run([cli.resolve('git'), '-c', 'core.hooksPath=' + str(root / 'no-hooks'),
+                            *args], cwd=root, check=True, timeout=10)
+        for path, remote in ((project, 'https://example.invalid/team/demo.git'),
+                             (copy, 'git@example.invalid:team/demo.git')):
+            git('init', '-q', str(path))
+            git('-C', str(path), 'remote', 'add', 'origin', remote)
+        git('-C', str(project), '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
+            'commit', '--allow-empty', '--no-gpg-sign', '-qm', 'fixture')
+        git('-C', str(project), 'worktree', 'add', '-q', '--detach', str(worktree))
+        target = project / 'Tests.csproj'
+        target.write_text('<Project/>')
+        with chdir(root):
+            test = ['dotnet', 'test', str(target), '--filter', 'Name=One']
+            keys = cli.project_keys(test)
+            self.assertTrue(keys)
+            self.assertIsNone(cli.project_keys(test + ['--results-directory', 'shared']))
+        with chdir(worktree):
+            self.assertEqual(cli.project_keys(['go', 'test', '.']), keys)
+        with chdir(copy):
+            other = cli.project_keys(['go', 'test', '.'])
+            self.assertNotEqual(keys[0], other[0])
+            self.assertTrue(set(keys).intersection(other))
+            self.assertIsNone(cli.project_keys(['node', '--test', '../src/smoke.test.js']))
+
     def test_unknown_temp_project_and_changed_script(self):
         with chdir(self.db.parent):
             Path('Probe.csproj').write_text('<Project/>')
