@@ -15,6 +15,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_guard import NOTICE, Ticket, check, identity, inherited_slot, job_name, pair_request, status, win
 import guard_scope as scope
+import guard_usage
 
 
 def cap_job(ticket_id):
@@ -492,6 +493,11 @@ def run(argv, medium=False, service=False):
     ticket = Ticket('medium:' + kind if medium else kind, project=project, activity=evidence.activity,
                     service=group == 'service', requester=requester(parent=True) if project else None)
     ticket.source = evidence.source
+    # 外部守护进程和长期服务无法按单个作业归因；工作区、入口或任务定义改变后不借用旧样本。
+    if (project and group != 'service' and evidence.source != '范围未知'
+            and kind != 'gradle' and Path(argv[0]).stem.lower() not in ('dotnet', 'msbuild')):
+        ticket.profile = scope.digest([project, str(Path.cwd()), evidence.activity, evidence.definition,
+                                       executable.st_mtime_ns, str(target)])
     if evidence.hint and project:
         def verify():
             return (identify(argv, requested_medium, service) == evidence and project_keys(argv, evidence) == project
@@ -519,7 +525,7 @@ def run(argv, medium=False, service=False):
                 return child.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 ticket.close()
-        return child.wait()
+        return guard_usage.measure(child, win, job, ticket)
     finally:
         if job:
             win.CloseHandle(job)

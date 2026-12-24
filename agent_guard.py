@@ -478,6 +478,7 @@ class Ticket:
         self.activity = activity
         self.source = None
         self.review = None
+        self.profile = None
         self.project = project
         self.service = service
         self.requester = requester
@@ -512,7 +513,7 @@ class Ticket:
                                   owners=[identity(os.getpid())], since=self.started, running=False,
                                   frontAt=None,
                                   project=self.project, service=self.service, requester=self.requester, source=self.source,
-                                  activity=self.activity))
+                                  activity=self.activity, profile=self.profile))
             head = head_waiter(state)
             if head and head['frontAt'] is None:
                 head['frontAt'] = max(head['since'], point[0])
@@ -639,4 +640,12 @@ def status(path=DB, *, panel=False):
             if entry['running'] and entry['kind'] not in ('avd', 'virtualbox'):
                 task['job'] = job_usage(entry)
         info['avd'] = avd_status()
+    # 试算是只读附注，读作业与样本库都在队列事务之外，不能改变 pairWith 或排队顺序。
+    from guard_usage import annotate
+    queue = state['queue']
+    chosen, _ = candidate(queue)
+    if (not chosen or not queue[0]['running'] or category(chosen) != 'medium'
+            or conflict(queue[0], chosen) or chosen.get('decision') == 'deny'):
+        chosen = None
+    annotate(info, queue, chosen, path, win, job_name, FIRST_FREE)
     return info

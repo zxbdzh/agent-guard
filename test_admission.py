@@ -595,6 +595,76 @@ class Admission(unittest.TestCase):
         self.assertTrue(reasons[1])
         self.assertEqual([q['state'] for q in g.status(self.db)['tasks']], ['running','running','queued'])
 
+    def test_trial_needs_both_profiles_and_never_changes_admission(self):
+        usage = cli.guard_usage
+        a, b = self.ticket('A', 'build'), self.ticket('B')
+        a.profile, b.profile = 'one', 'two'
+        self.free = 11
+        self.assertTrue(a.poll())
+        self.assertEqual(self.advance(a, 15), 15)
+        self.assertIsNone(self.advance(b, 55))
+        path = self.db.with_suffix('.usage.db')
+        now = int(usage.time.time())
+        self.assertEqual(g.status(self.db)['tasks'][1]['trial']['note'], '样本不足')
+        for i in range(5):
+            usage.record(path, a.profile, 2048, 20, True, now)
+            usage.record(path, b.profile, 1024, 15, i != 0, now)
+        row = g.status(self.db)['tasks'][1]
+        self.assertEqual(row['usage'], dict(samples=4, minimum=5))
+        self.assertNotIn('remainingGiB', row['trial'])
+        usage.record(path, b.profile, 1024, 20, True, now)
+        with (patch.object(g.win, 'OpenJobObjectW', return_value=1), patch.object(g.win, 'CloseHandle'),
+              patch('guard_usage.resident_mib', side_effect=[1024, 3000, None])):
+            row = g.status(self.db)['tasks'][1]
+            self.assertEqual(row['trial']['remainingGiB'], 9)
+            self.assertTrue(row['trial']['meetsReserve'])
+            self.assertNotIn('pairWith', row)
+            self.assertIn('18 GiB', row['waitReason'])
+            for _ in range(2):
+                self.assertNotIn('remainingGiB', g.status(self.db)['tasks'][1]['trial'])
+        with self.assertRaises(ValueError):
+            self.decide(b, a)
+        self.assertTrue(b.poll())
+
+    def test_usage_rollover_expiry_and_definition_change(self):
+        from contextlib import closing
+        u = cli.guard_usage
+        path = self.db.with_suffix('.usage.db')
+        for i in range(22):
+            u.record(path, 'opaque', 99-i, 12, True, 100+i)
+        with closing(u.sqlite3.connect(path)) as db:
+            self.assertEqual(u.summary(db, 'opaque', 130), dict(samples=20, minimum=5, peakMiB=97, maxSeconds=12))
+            self.assertEqual(u.summary(db, 'changed', 130)['samples'], 0)
+            self.assertEqual(u.summary(db, 'opaque', 122 + u.TTL)['samples'], 0)
+            u.record(path, 'changed', 12, 7, True, 122 + u.TTL)
+            self.assertEqual(db.execute('SELECT count(*) FROM usage').fetchone()[0], 1)
+
+    def test_physical_measurement_skips_bad_samples_and_returns_child_code(self):
+        from unittest.mock import Mock
+        from subprocess import TimeoutExpired
+        u = cli.guard_usage
+        t = self.ticket('A')
+        t.profile = 'opaque'
+        for values, code, good in [([11, 33, 15, 0], 0, True), ([11, None, 15, 0], 0, False),
+                                   ([11, 22, 15, 0], 7, False), ([11, 22, 15, 1], 0, False)]:
+            child = Mock()
+            child.wait.side_effect = [TimeoutExpired('fixture', 1)] * 3 + [code]
+            with patch('guard_usage.resident_mib', side_effect=values), patch('guard_usage.record') as save:
+                self.assertEqual(u.measure(child, g.win, 1, t), code)
+                self.assertEqual(save.call_args.args[4], good)
+                self.assertEqual(save.call_args.args[2], max(v or 0 for v in values))
+
+    def test_host_job_is_queryable_when_managed(self):
+        ref = os.environ.get('AGENT_GUARD_RUNNING')
+        if not ref:
+            self.skipTest('仅在受管入口检查当前作业的只读计数')
+        job = g.c.c_void_p(g.win.OpenJobObjectW(4, False, g.job_name(ref)))
+        self.assertTrue(job)
+        try:
+            self.assertGreater(cli.guard_usage.resident_mib(g.win, job, os.getppid()), 0)
+        finally:
+            g.win.CloseHandle(job)
+
     def test_medium_waits_for_exit(self):
         with (patch('guard_cli.Ticket') as ticket, patch('guard_cli.wait_for_turn'),
               patch('guard_cli.inherited_slot', return_value=False),
