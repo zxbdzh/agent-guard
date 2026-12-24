@@ -1,9 +1,11 @@
 """只读、定长的目标证据。始终以真实执行目录解析；不调用 Shell 或项目工具。"""
+import ctypes
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import stat
 import subprocess
 from typing import NamedTuple
 import threading
@@ -84,6 +86,28 @@ SIGNALS = {
                                 r'watchFiles|(?:fs|chokidar|watchfiles)\.watch)\s*\(|\bAGENT_GUARD_READY_FILE\b'),
 }
 
+# 键是唯一可发送的新增线索；值只用于本地显示用途，不表示任务范围。
+INFER_SIGNALS = {
+    ('go', 'test'): 'test', ('go', 'vet'): 'check',
+    ('cargo', 'test'): 'test', ('cargo', 'check'): 'check', ('cargo', 'clippy'): 'check',
+    ('dotnet', 'test'): 'test', ('pytest', 'run'): 'test', ('vitest', 'run'): 'test', ('jest', 'run'): 'test',
+    **dict.fromkeys(CHECKS, 'check'),
+    ('node', 'test'): 'test',
+    ('subprocess', 'run'): 'command',
+}
+PYTHONS = ('python', 'python3', 'py')
+POWERSHELL = ('pwsh', 'powershell')
+INTERPRETER_FLAGS = {
+    'node': ('--no-warnings',),
+    **dict.fromkeys(PYTHONS, ('-B', '-u', '-Xutf8')),
+    **dict.fromkeys(POWERSHELL, ('-nologo', '-noprofile', '-noninteractive')),
+}
+LAUNCHERS = {
+    'node': (re.compile(r'\b(?:exec(?:File)?(?:Sync)?|spawn(?:Sync)?)\s*\('), r'\bprocess\.argv\b'),
+    'python': (re.compile(r'\b(?:subprocess\.(?:run|call|Popen|check_call|check_output)|os\.system)\s*\('), r'\bsys\.argv\b'),
+    'powershell': (re.compile(r'(?im)(?:^|[;\n{|])[ \t]*&\s+|\bStart-Process(?:\s+-FilePath)?\s+'), r'\$args\b'),
+}
+
 
 def builtin_server(tool, args):
     start = args[0] if args else ''
@@ -101,48 +125,171 @@ def intent(tool, call):
             return 'build'
         if call in PACKS:
             return 'package'
-    if tool in SCRIPTS and call in SIGNALS:
-        return SIGNALS[call][0]
+    if tool in SCRIPTS:
+        if call in SIGNALS:
+            return SIGNALS[call][0]
+        if call in INFER_SIGNALS:
+            return 'infer'
+
+
+def _read_script(name):
+    path = Path(name)
+    parts = path.parts[bool(path.anchor):]
+    if (len(name) > 4096 or name.startswith(('//', '\\\\')) or (path.anchor and not path.is_absolute())
+            or (os.name != 'nt' and '\\' in name) or name.endswith(('/', '\\', '/.', '\\.'))
+            or any(p.rstrip(' .') != p or re.search(r'[<>:"|?*\x00-\x1f]', p) or PureWindowsPath(p).is_reserved()
+                   for p in parts)):
+        raise ValueError('脚本路径不明确')
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    if os.name == 'nt' and (not re.fullmatch(r'[a-zA-Z]:\\', path.anchor)
+                            or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3):
+        raise ValueError('脚本不在本机固定磁盘')
+    # 逐级从盘根检查，不先 resolve，避免主动跟随链接或挂载点。
+    for directory in reversed(path.parents):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError('脚本父目录不明确')
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 131072
+            or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError('脚本不是定长普通文件')
+    with path.open('rb') as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError('脚本发生变更')
+        raw = stream.read(131073)
+    if len(raw) > 131072 or b'\0' in raw:
+        raise ValueError('脚本不是定长 UTF-8 文本')
+    return raw.decode('utf-8-sig'), hashlib.sha256(raw).hexdigest()
+
+
+def _invocation_signal(tool, option):
+    option = option.lower()
+    call = tool, '--noEmit' if option == '--noemit' else option
+    if tool in ('pytest', 'vitest', 'jest'):
+        return tool, 'run'
+    if call in INFER_SIGNALS:
+        return call
+    if call in BUILDS or call in (('dotnet', 'build'), ('cmake', '--build')):
+        return 'compiler', 'build'
+
+
+def _literal_signal(target):
+    word = re.match(r'''(?:['"`](?:[^'"`\r\n]*[/\\])??)?([a-z][a-z0-9-]*)(?:\.(?:exe|cmd))?['"`]?(?=$|[\s,)\]])''',
+                    target, re.I)
+    if word:
+        option = re.match(r'''(?:\s*,\s*\[?\s*|\s+(?:-ArgumentList\s+(?:@\(\s*)?)?)['"`]?([\w-]+)''',
+                          target[word.end():], re.I)
+        return _invocation_signal(word[1].lower(), option[1] if option else '')
+
+
+def _script_signal(tool, content, forwarded, legacy):
+    # 只取有操作的固定词法线索，不执行或完整解析解释器语言。
+    content = re.sub(r'(?m)^[ \t]*(?:#|//).*', '', content)
+    if legacy:
+        for call, (_, pattern) in SIGNALS.items():
+            if re.search(pattern, content, re.I):
+                return call
+    if tool in POWERSHELL:
+        for statement in re.finditer(r'(?:^|[;\n{|])[ \t]*', content):
+            call = _literal_signal(content[statement.end():statement.end() + 512])
+            if call:
+                return call
+    elif tool in PYTHONS and re.search(r'\bpytest\.main\s*\(', content):
+        return 'pytest', 'run'
+    family = 'powershell' if tool in POWERSHELL else 'python' if tool in PYTHONS else 'node'
+    launcher, argv_marker = LAUNCHERS[family]
+    fallback = None
+    for launch in launcher.finditer(content):
+        target = content[launch.end():launch.end() + 512].lstrip()
+        if target.startswith(('[', '(')):
+            target = target[1:].lstrip()
+        if not target or target[0] in '])},;' or re.match(r'''(['"`])\s*\1(?=$|[\s,)\]])''', target):
+            continue
+        call = _literal_signal(target)
+        if call:
+            return call
+        if re.search(argv_marker, target):
+            if not forwarded and re.match(argv_marker, target):
+                continue
+            # Python -c 占 sys.argv[0]，包装器有时先消费目录等参数再转交余下命令。
+            start = re.match(r'sys\.argv\[\s*([1-9]\d{0,3})\s*:\s*\]', target) if tool in PYTHONS else None
+            offset = int(start[1]) - 1 if start else 0
+            if offset < len(forwarded):
+                entry = PureWindowsPath(forwarded[offset]).name.lower().removesuffix('.exe').removesuffix('.cmd')
+                call = _invocation_signal(entry, forwarded[offset + 1] if len(forwarded) > offset + 1 else '')
+                if call:
+                    return call
+        fallback = ('subprocess', 'run')
+    if (tool == 'node' and fallback and re.search(r'\b(?:node:assert|assert\.\w+\()', content)
+            and re.search(r'\.test\.[cm]?js\b|[\'"]--test[\'"]', content)):
+        return 'node', 'test'
+    return fallback
 
 
 def script_hint(tool, args, base):
-    # 只越过不改变脚本入口的解释器选项。内联命令、模块和脚本参数仍不展开。
-    if tool in ('python', 'python3', 'py'):
-        while args:
-            if args[0] in ('-B', '-u', '-Xutf8'):
-                args = args[1:]
-            elif args[:2] == ['-X', 'utf8']:
-                args = args[2:]
-            else:
-                break
+    # 只越过不改入口的选项；不展开模块、预加载、编码命令或响应文件。
+    flags = INTERPRETER_FLAGS[tool]
+    offset = 0
+    while offset < len(args):
+        flag = args[offset].lower() if tool in POWERSHELL else args[offset]
+        if flag in flags:
+            offset += 1
+        elif tool in PYTHONS and tuple(args[offset:offset + 2]) == ('-X', 'utf8'):
+            offset += 2
+        elif (tool in POWERSHELL and flag == '-executionpolicy' and offset + 1 < len(args)
+              and args[offset + 1].lower() in ('bypass', 'remotesigned', 'restricted', 'allsigned', 'unrestricted', 'default')):
+            offset += 2
+        else:
+            break
+    args = args[offset:]
     if tool == 'node' and args[:1] == ['--watch']:
         args = args[1:]
     # 只接受明确的监听参数，不能靠附加 --watch 把多步脚本改成服务。
     if len(args) > 1 and args[1:] == ['--watch']:
         args = args[:1]
-    if tool in ('pwsh', 'powershell'):
-        while args and args[0].lower() in ('-nologo', '-noprofile', '-noninteractive'):
-            args = args[1:]
-        if args and args[0].lower() == '-file':
-            args = args[1:]
-    if (len(args) != 1 or Path(args[0]).anchor or '..' in Path(args[0]).parts or ':' in args[0]
-            or Path(args[0]).suffix.lower() not in SCRIPTS[tool]):
+    if not args:
         return base
+    entry = args[0].lower() if tool in POWERSHELL else args[0]
+    forwarded = args[1:]
     try:
-        content, stamp = _read(args[0])
+        if (tool in PYTHONS and entry == '-c') or (tool in POWERSHELL and entry in ('-command', '-c')):
+            command = forwarded if tool in POWERSHELL else forwarded[:1]
+            if not command or sum(map(len, command)) + len(command) - 1 > 131072:
+                return base
+            content = ' '.join(command)
+            if not content.strip() or '\0' in content:
+                return base
+            stamp = digest(content)
+            forwarded = forwarded[1:]
+            legacy = True
+            local_entry = False
+        else:
+            if (tool in POWERSHELL and entry in ('-file', '-f')) or (tool not in POWERSHELL and entry == '--'):
+                args = forwarded
+            if not args or args[0].startswith('-') or Path(args[0]).suffix.lower() not in SCRIPTS[tool]:
+                return base
+            content, stamp = _read_script(args[0])
+            forwarded = args[1:]
+            legacy = not forwarded
+            local_entry = not forwarded and not Path(args[0]).anchor and '..' not in Path(args[0]).parts
     except (OSError, ValueError, RuntimeError):
         return base
-    for call, (purpose, pattern) in SIGNALS.items():
-        if re.search(pattern, content, re.I):
-            readiness = ''
-            if purpose == 'dev':
-                # 构建和打包优先。仅监视文件的脚本需要在完成初始化后显式报到。
-                if re.search(r'\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|pack|test)\b', content, re.I):
-                    return Scope('heavy', 'build', '脚本包含其他步骤', digest([base.definition, stamp]))
-                tcp = re.search(r'\b(?:createServer|serve_forever|(?:Threading)?HTTPServer|uvicorn\.run|listen)\s*\(',
-                                content, re.I)
-                readiness = 'tcp' if tcp and 'AGENT_GUARD_READY_FILE' not in content else 'file'
-            return Scope('heavy', purpose, '脚本用途待核实', digest([base.definition, stamp]), (tool, *call), readiness)
+    call = _script_signal(tool, content, forwarded, legacy)
+    if call:
+        purpose = INFER_SIGNALS[call] if call in INFER_SIGNALS else SIGNALS[call][0]
+        readiness = ''
+        # 外部脚本和内联命令可以提示用途，不能借此启动监听、提前归还名额。
+        if purpose == 'dev' and not local_entry:
+            purpose = 'command'
+        elif purpose == 'dev':
+            # 构建和打包优先。仅监视文件的脚本需要在完成初始化后显式报到。
+            if re.search(r'\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|pack|test)\b', content, re.I):
+                return Scope('heavy', 'build', '脚本包含其他步骤', digest([base.definition, stamp]))
+            tcp = re.search(r'\b(?:createServer|serve_forever|(?:Threading)?HTTPServer|uvicorn\.run|listen)\s*\(',
+                            content, re.I)
+            readiness = 'tcp' if tcp and 'AGENT_GUARD_READY_FILE' not in content else 'file'
+        return Scope('heavy', purpose, '脚本用途待核实', digest([base.definition, stamp]), (tool, *call), readiness)
     return base
 
 def inspect(argv, category, activity):
@@ -253,10 +400,21 @@ def local_advisor(summary, timeout):
     # 通用版没有联网默认值；只加载安装目录里的适配器，不搜索任务目录的插件。
     adapter = Path(__file__).resolve().with_name('guard_local_model.py')
     if not adapter.is_file() or adapter.is_symlink():
-        return None
+        return 'unavailable'
     import guard_local_model
     if Path(guard_local_model.__file__).resolve() == adapter:
-        return guard_local_model.suggest(summary, timeout)
+        return getattr(guard_local_model, 'advise', guard_local_model.suggest)(summary, timeout)
+    return 'unavailable'
+
+
+# 用途建议与可改变准入的单项目检查分开，不能由网关增添新类别。
+PURPOSES = ('test', 'check', 'build', 'package', 'dev')
+REVIEW_REASONS = {
+    'unavailable': '未接入识别适配器', 'disabled': '识别未开启或配置未核实',
+    'offline': '识别服务不可用', 'auth': '识别服务认证失败',
+    'unknown': '未能确定用途', 'invalid': '回复格式无效', 'failed': '识别失败',
+    'changed': '配置已变化', 'timeout': '识别超时',
+}
 
 
 class Review:
@@ -267,6 +425,8 @@ class Review:
         self.finished = False
         tool, *call = evidence.hint
         self.candidate = intent(tool, tuple(call))
+        self.reason = '等待复核条件'
+        self.purpose = None
 
     def start(self, peer):
         if not peer or self.peer:
@@ -274,23 +434,26 @@ class Review:
         self.peer, self.deadline = peer, time.monotonic() + 5
         tool, checker, option = self.evidence.hint
         if not self.candidate:
-            self.finished = True
+            self.reply = time.monotonic(), 'invalid'
             return
-        summary = dict(tool=tool, invocation=[checker, option], targets=1, candidates=[self.candidate, 'unknown'])
+        choices = PURPOSES if self.candidate == 'infer' else (self.candidate,)
+        summary = dict(tool=tool, invocation=[checker, option], targets=1, candidates=[*choices, 'unknown'])
 
         def ask():
             try:
                 result = self.suggest(summary, 5)
-                accepted = bool(self.candidate) and result == {'candidate': self.candidate}
+                outcome = next((k for k in choices if result == {'candidate': k}), None)
+                if not outcome:
+                    outcome = result if isinstance(result, str) and result in REVIEW_REASONS else 'unknown'
             except Exception:
                 # 不把网关异常原文带进队列或终端。
-                accepted = False
-            self.reply = time.monotonic(), accepted
+                outcome = 'failed'
+            self.reply = time.monotonic(), outcome
 
         try:
             threading.Thread(target=ask, daemon=True).start()
         except RuntimeError:
-            self.finished = True
+            self.reply = time.monotonic(), 'failed'
 
     def result(self):
         if not self.peer or self.finished:
@@ -299,10 +462,16 @@ class Review:
         if reply is None and time.monotonic() < self.deadline:
             return None
         self.finished = True
-        if not reply or reply[0] > self.deadline or not reply[1]:
+        outcome = reply[1] if reply and reply[0] <= self.deadline else 'timeout'
+        if outcome in REVIEW_REASONS:
+            self.reason = REVIEW_REASONS[outcome]
             return False
-        # 只凭识别结果不能降级；用实际目标重新读取本地配置和归属。
+        # 始终在队列事务外重读实际目标，配置或脚本改变后拒绝旧答复。
+        self.reason = '入口或范围已变化'
         try:
-            return self.verify()
+            if self.verify():
+                self.purpose = outcome
+                return True
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            return False
+            pass
+        return False

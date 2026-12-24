@@ -479,14 +479,14 @@ class Admission(unittest.TestCase):
                 a = self.ticket('A', 'build')
                 a.source, a.activity = evidence.source, evidence.activity
                 a.review = cli.scope.Review(evidence, lambda: cli.identify(argv) == evidence, suggest)
-                a.poll()
-                self.assertIsNotNone(self.advance(a, self.t + 25))
-                b = self.ticket('B')
-                b.poll()
                 with patch('guard_scope.threading.Thread') as t:
-                    a.review_running()
+                    a.poll()
                     t.call_args.kwargs['target']()
+                    self.assertIsNotNone(self.advance(a, self.t + 25))
+                    b = self.ticket('B')
+                    b.poll()
                     a.review_running()
+                    t.assert_called_once()
                 self.assertEqual(calls[0]['candidates'], [expected, 'unknown'])
                 self.assertNotIn('private', str(calls))
                 row, waiting = g.status(self.db)['tasks']
@@ -499,6 +499,62 @@ class Admission(unittest.TestCase):
             self.assertFalse(cli.identify(argv).hint)
             self.assertFalse(cli.identify(['node', '-e', body]).hint)
             self.assertFalse(cli.identify(['node', '../private.mjs']).hint)
+
+    def test_script_review_does_not_need_a_peer_or_project(self):
+        evidence = cli.scope.Scope('heavy', 'package', '脚本用途待核实', 'stamp', ('node', 'archive', 'zip'))
+        for result, valid, reason in [({'candidate': 'package'}, True, '建议为打包'),
+                                      ({'candidate': 'package'}, False, '已变化'),
+                                      ({'candidate': 'single-check'}, True, '未能确定'),
+                                      ('disabled', True, '未开启')]:
+            with self.subTest(result=result, valid=valid), patch('guard_scope.threading.Thread') as thread:
+                item = self.ticket(None, 'build')
+                item.source, item.activity = evidence.source, 'command'
+                item.review = cli.scope.Review(evidence, lambda: valid, lambda *_: result)
+                item.poll()
+                status = g.status(self.db)['tasks'][0]
+                self.assertEqual(status['displayCategory'], 'unknown')
+                self.assertIn('正在识别', status['aiReason'])
+                thread.call_args.kwargs['target']()
+                if item.admitted:
+                    item.review_running()
+                else:
+                    item.poll()
+                row = g.status(self.db)['tasks'][0]
+                self.assertIn(reason, row['aiReason'])
+                self.assertEqual(row['activity'], 'command')
+                self.assertFalse(row['projectKnown'])
+                self.assertNotIn('pairWith', row)
+                self.assertEqual((row['category'], row['displayCategory']), ('heavy', 'unknown'))
+                thread.assert_called_once()
+                item.close()
+
+    def test_display_distinguishes_unknown_from_verified_heavy(self):
+        self.start()
+        other = self.ticket('B', 'build')
+        other.source = '范围未知'
+        other.poll()
+        first, second = g.status(self.db)['tasks']
+        self.assertNotIn('displayCategory', first)
+        self.assertIn('本地规则', first['aiReason'])
+        self.assertEqual(second['displayCategory'], 'unknown')
+        self.assertIn('无可安全发送', second['aiReason'])
+
+    def test_suggested_service_cannot_release_a_build_slot(self):
+        evidence = cli.scope.Scope('heavy', 'command', '脚本用途待核实', 'v1', ('python', 'subprocess', 'run'))
+        item = self.ticket('A', 'build')
+        item.source, item.activity = evidence.source, evidence.activity
+        item.review = cli.scope.Review(evidence, lambda: True, lambda *_: {'candidate': 'dev'})
+        with patch('guard_scope.threading.Thread') as thread:
+            item.poll()
+            thread.call_args.kwargs['target']()
+            self.assertIsNotNone(self.advance(item, self.t + 25))
+            item.review_running()
+        status = g.status(self.db)
+        row, = status['tasks']
+        self.assertIn('建议为开发服务', row['aiReason'])
+        self.assertEqual((row['state'], row['activity'], row['category']), ('running', 'command', 'heavy'))
+        self.assertFalse(status.get('listeners'))
+        item.close()
 
     def test_custom_build_review_does_not_turn_into_a_check_or_take_a_stale_peer(self):
         with chdir(self.db.parent):
@@ -1263,6 +1319,135 @@ class Admission(unittest.TestCase):
             self.assertTrue(ticket.call_args.args[0].startswith('medium:'))
             self.assertEqual(ticket.call_args.kwargs['activity'], 'test')
             ticket.return_value.close.assert_called_once()
+
+
+class InterpreterEvidence(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_known_command_ignores_inferred_script_purpose(self):
+        with chdir(self.root):
+            args = ['pwsh', '-File', 'wrapper.ps1', 'build']
+            Path('wrapper.ps1').write_text('Write-Host ok')
+            original = cli.identify(args)
+            self.assertEqual(original.source, '命令范围')
+            Path('wrapper.ps1').write_text('go test ./pkg')
+            self.assertEqual(cli.identify(args), original)
+
+    def test_inline_and_absolute_script_hints_never_grant_listener_readiness(self):
+        script = self.root / 'external.py'
+        body = 'server.serve_forever()'
+        script.write_text(body)
+        for argv in (['python', '-c', body], ['python', str(script)]):
+            with self.subTest(argv=argv):
+                evidence = cli.identify(argv)
+                self.assertEqual(evidence.hint, ('python', 'server', 'watch'))
+                self.assertEqual((evidence.activity, evidence.readiness), ('command', ''))
+                with self.assertRaises(ValueError):
+                    cli.identify(argv, service=True)
+
+    def test_absolute_node_script_outside_project_has_a_content_stamp(self):
+        project = self.root / 'project'
+        project.mkdir()
+        script = self.root / 'temporary wrapper.mjs'
+        script.write_text("spawnSync('go', ['test', './fixture'])", encoding='utf-8')
+        with chdir(project):
+            argv = ['node', '--no-warnings', str(script)]
+            initial = cli.identify(argv, medium=True)
+            script.write_text("execSync('go test ./other')", encoding='utf-8')
+            updated = cli.identify(argv)
+        self.assertEqual(initial.hint, ('node', 'go', 'test'))
+        self.assertEqual((initial.category, initial.activity, initial.source), ('heavy', 'test', '脚本用途待核实'))
+        self.assertEqual(initial.hint, updated.hint)
+        self.assertNotEqual(initial.definition, updated.definition)
+
+    def test_node_test_driver_uses_fixed_evidence_only(self):
+        script = self.root / 'wrapper.mjs'
+        script.write_text("import assert from 'node:assert'; execFileSync(process.execPath, ['private.test.mjs'])")
+        self.assertEqual(cli.identify(['node', str(script)]).hint, ('node', 'node', 'test'))
+
+    def test_inline_and_file_wrappers_only_offer_fixed_signals(self):
+        script = self.root / 'wrapper.ps1'
+        script.write_text(r"Start-Process -FilePath 'C:\Tools\cargo.exe' -ArgumentList @('check', 'fixture')",
+                          encoding='utf-8')
+        cases = (
+            (['python', '-c', 'import sys, subprocess; subprocess.call(sys.argv[2:])',
+              'opaque', 'go', 'test', '-overlay', 'fixture.json'], ('python', 'go', 'test'), 'test'),
+            (['python', '-X', 'utf8', '-c', 'import sys, subprocess; subprocess.run(sys.argv[1:])',
+              'go', 'test', '-overlay', 'fixture.json', './fixture'], ('python', 'go', 'test'), 'test'),
+            (['pwsh', '-NoProfile', '-Command', '&', 'go.exe', 'vet', './fixture'], ('pwsh', 'go', 'vet'), 'check'),
+            (['powershell', '-ExecutionPolicy', 'Bypass', '-File', str(script), 'fixture'],
+             ('powershell', 'cargo', 'check'), 'check'),
+            (['python', '-c', 'import subprocess; subprocess.run(resolve_command())'],
+             ('python', 'subprocess', 'run'), 'command'),
+        )
+        for argv, hint, activity in cases:
+            with self.subTest(hint=hint):
+                evidence = cli.identify(argv, medium=True)
+                self.assertEqual((evidence.category, evidence.activity, evidence.hint), ('heavy', activity, hint))
+                self.assertIsNone(cli.scope.standalone_keys(evidence))
+                self.assertIn(hint[1:], cli.scope.INFER_SIGNALS)
+                self.assertEqual(cli.scope.intent(hint[0], hint[1:]), 'infer')
+        for call in cli.scope.INFER_SIGNALS:
+            self.assertIsNone(cli.scope.intent('unknown', call))
+            for tool in cli.scope.SCRIPTS:
+                self.assertEqual(cli.scope.intent(tool, call), 'infer')
+
+    def test_model_summary_omits_wrapper_content_and_arguments(self):
+        evidence = cli.identify(['python', '-c', 'import subprocess; subprocess.run(["go", "test", "opaque-value"])'])
+        calls = []
+        review = cli.scope.Review(evidence, lambda: True, lambda summary, _: calls.append(summary))
+        with patch('guard_scope.threading.Thread') as thread:
+            review.start('fixture-peer')
+            thread.call_args.kwargs['target']()
+        self.assertEqual(calls, [dict(tool='python', invocation=['go', 'test'], targets=1,
+                                      candidates=[*cli.scope.PURPOSES, 'unknown'])])
+
+    def test_unsafe_paths_are_rejected_before_stat(self):
+        paths = (r'\\server\share\tool.mjs', r'\\?\C:\tool.mjs', r'\\.\C:\tool.mjs', r'C:tool.mjs',
+                 r'\tool.mjs', r'a\..\tool.mjs', r'CON.mjs', r'folder. \tool.mjs', r'tool.mjs:stream.mjs')
+        with patch.object(Path, 'lstat') as inspect_path:
+            for path in paths:
+                self.assertFalse(cli.identify(['node', '--no-warnings', path]).hint, path)
+            inspect_path.assert_not_called()
+        with (patch.object(cli.scope.ctypes.windll.kernel32, 'GetDriveTypeW', return_value=4),
+              patch.object(Path, 'lstat') as inspect_path):
+            self.assertFalse(cli.identify(['node', str(self.root / 'tool.mjs')]).hint)
+            inspect_path.assert_not_called()
+
+    def test_reparse_points_and_hard_links_are_not_opened(self):
+        from types import SimpleNamespace
+
+        directory = self.root / 'subdir'
+        directory.mkdir()
+        script = directory / 'wrapper.mjs'
+        script.write_text("spawnSync('go', ['test'])", encoding='utf-8')
+        real_lstat = Path.lstat
+        for target, attributes, links in ((directory, 0x400, 1), (script, 0x400, 1), (script, 0, 2)):
+            def lstat(path):
+                info = real_lstat(path)
+                if path == target:
+                    return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size, st_nlink=links,
+                                           st_file_attributes=attributes)
+                return info
+
+            with patch.object(Path, 'lstat', lstat), patch.object(Path, 'open') as open_path:
+                self.assertFalse(cli.identify(['node', str(script)]).hint)
+                open_path.assert_not_called()
+
+    def test_empty_unsupported_or_oversized_entries_have_no_hint(self):
+        script = self.root / 'too-large.mjs'
+        script.write_bytes(b' ' * 131073)
+        with chdir(self.root):
+            for argv in (
+                ['node', '--no-warnings'], ['node', '-e', "spawnSync('go', ['test'])"],
+                ['node', '--no-warnings', str(script)], ['python', '-m', 'unsupported'],
+                ['python', '-c', '  ', 'go', 'test'], ['python', '-c', 'subprocess.run([])', 'go', 'test'],
+                ['python', '-c', '# subprocess.run(["go", "test"])'], ['python', '-c', 'subprocess.run(sys.argv[1:])'],
+                ['python', '-c', 'print("go test")', 'go', 'test'], ['pwsh', '-EncodedCommand', 'fixture'],
+                ['pwsh', '-Command', ''], ['pwsh', '-Command', 'Start-Process -FilePath ""'],
+            ):
+                self.assertFalse(cli.identify(argv).hint, argv)
 
 
 if __name__ == '__main__':

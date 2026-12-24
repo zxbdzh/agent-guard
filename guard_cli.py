@@ -489,7 +489,8 @@ def run(argv, medium=False, service=False):
     evidence = identify(argv, medium, service)
     group = evidence.category
     if medium and group == 'heavy' and not evidence.readiness:
-        print('[agent-guard] 范围较大或无法确认，按大任务排队；局部检查请直接指定测试器和目标。',
+        reason = '已确认完整任务' if evidence.source in ('命令范围', '完整构建或打包') else '执行范围未核实'
+        print(f'[agent-guard] {reason}，按大任务排队。局部检查请直接指定测试器和目标。',
               file=sys.stderr, flush=True)
     requested_medium = medium
     medium = group != 'heavy'
@@ -521,7 +522,10 @@ def run(argv, medium=False, service=False):
                 and os.path.samestat(directory, Path.cwd().stat()) and target_state(argv) == target
                 and workspace()[1] == head)
 
-    if evidence.hint and project:
+    if evidence.hint:
+        # 没有项目身份也可辨认用途，但不能据此建立项目身份或申请并行。
+        if not project:
+            ticket.source = '脚本用途待核实'
         ticket.review = scope.Review(evidence, verify)
 
     def reacquire(next_ticket, proc):

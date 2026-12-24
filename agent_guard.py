@@ -396,7 +396,18 @@ def candidate(queue):
     return first, []
 
 
+def recognition_reason(item, unknown):
+    if item.get('aiReason'):
+        return item['aiReason']
+    if unknown:
+        return '无可安全发送的操作线索'
+    return '启动或独占任务，无需识别' if category(item) in ('exclusive', 'service') else '本地规则已判定'
+
+
 def review_peer(state, item):
+    # 脚本仅补用途，入队即以自身为凭据，无需等待另一个项目或并行机会。
+    if item.get('source') == '脚本用途待核实':
+        return item['id']
     # 绑定实际阻塞的这对申请，队首或运行项改变后不沿用答复。
     queue = state['queue']
     if not item.get('project') or item.get('peer') or category(item) != 'heavy':
@@ -414,9 +425,6 @@ def review_peer(state, item):
     if (not peer or not peer.get('project') or peer.get('peer') or category(peer) in ('exclusive', 'service')
             or set(item['project']).intersection(peer['project'])):
         return None
-    # 多步脚本只能补用途，无法证明隔离。只在队首阻塞时问一次。
-    if item.get('source') == '脚本用途待核实':
-        return peer['id'] if item is active or queue[1] is item else None
     if item is active and peer.get('source') in ('自定义检查待识别', '自定义构建待识别'):
         return peer['id']  # 双方都在等待识别时，先让运行项提供证据。
     probe = dict(item, kind='medium:build', source='单项目类型检查')
@@ -564,21 +572,29 @@ class Ticket:
         verdict = self.review.result() if self.review else None
         self.review_peer = None
         why = self._poll(verdict)
-        if why and self.review:
+        if self.review and (why or self.review_peer == self.id):
             self.review.start(self.review_peer)
         return why
 
     def _review(self, state, item, verdict):
         if verdict is None:
-            return review_peer(state, item) if not self.review.peer else None
+            if self.review.peer or self.review.finished:
+                return None
+            peer = review_peer(state, item)
+            item['aiReason'] = '正在识别用途' if peer else '没有可复核的调度冲突'
+            return peer
         if not verdict or review_peer(state, item) != self.review.peer:
-            item['source'] = '范围未知'
-        elif self.review.candidate == 'single-check':
-            item.update(kind='medium:' + self.kind, activity='check', source='模型建议，已核实单项目检查')
+            item.update(source='范围未知', aiReason='排队条件已变化' if verdict else self.review.reason)
+        elif self.source == '脚本用途待核实':
+            # 任意脚本、未知项目的建议都不能改变类别、项目或服务生命周期。
+            purpose = 'check' if self.review.purpose == 'single-check' else self.review.purpose
+            label = {'test': '测试', 'check': '检查', 'build': '构建', 'package': '打包', 'dev': '开发服务'}[purpose]
+            item.update(source='模型建议，范围未核实', aiReason=f'建议为{label}，未改变调度')
+        elif self.review.purpose == 'single-check' and self.source == '自定义检查待识别':
+            item.update(kind='medium:' + self.kind, activity='check', source='模型建议，已核实单项目检查',
+                        aiReason='已复核单项目检查')
         elif self.source == '自定义构建待识别':
-            item['source'] = '模型建议，已核实构建入口'
-        else:
-            item['source'] = '模型建议，范围未核实'
+            item.update(source='模型建议，已核实构建入口', aiReason='已复核构建入口')
 
     def review_running(self):
         # 只有启动器持有原始证据。状态查询、旧申请和其他会话都不能代它发起识别。
@@ -698,7 +714,8 @@ def status(path=DB, *, panel=False):
         recent = state.get('samples') and 0 <= now - state['samples'][-1][0] <= 6
         head = head_waiter(state)
         gate, low, high = first_gate(state)
-        tasks = [dict(kind=q['kind'], owner=q['owner'], category=category(q), activity=q.get('activity'),
+        tasks = [dict(kind=q['kind'], owner=q['owner'], category=category(q),
+                      activity=q.get('activity'),
                       scope=q.get('source'), projectKnown=bool(q.get('project')),
                       waitReason='' if q['running'] else waiting_reason(state, q, recent),
                       state='running' if q['running'] else 'queued',
@@ -724,6 +741,11 @@ def status(path=DB, *, panel=False):
         if state.get('listeners'):
             info['listeners'] = [dict(owner=s['owner'], busy=s['busy']) for s in state['listeners'].values()]
         for row, entry in zip(tasks, state['queue']):
+            unknown = row['category'] == 'heavy' and not known_scope(entry)
+            if unknown:
+                # 展示范围与实际准入分开，旧客户端继续遵守 heavy 的保护条件。
+                row['displayCategory'] = 'unknown'
+            row['aiReason'] = recognition_reason(entry, unknown)
             if 'frontAt' not in entry:
                 continue  # 旧版申请没有分段时间，不倒推。
             if entry.get('lowMemoryTest'):
