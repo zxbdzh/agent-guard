@@ -219,6 +219,8 @@ def observe(state, point):
                 gate.pop('coolSince', None)
     if history and now - history[-1][0] < 0.5:
         # 多人轮询时复用采样点；反复替换最后一点会让整个队列始终攒不够 15 秒。
+        # 不挪动时间窗，但保留合并期间的最低余量，否则已暂停的第二名额还在显示旧读数。
+        history[-1][3] = min(history[-1][3], free)
         missing = (len(point) < 5 or not point[4] or len(history[-1]) < 5
                    or point[4].keys() != history[-1][4].keys())
         if missing or free < PAIR_FREE:
@@ -335,10 +337,15 @@ def conflict(active, item):
         return '低内存放行的局部测试须单独运行'
     if 'exclusive' in (category(active), category(item)):
         return '虚拟机启动期间单独运行'
-    if not active.get('project') or not item.get('project'):
-        return '项目归属不明，单独运行'
+    if not active.get('project'):
+        return '运行项和本项归属不明，单独运行' if not item.get('project') else '运行项归属不明，单独运行'
+    if not item.get('project'):
+        return '本项归属不明，单独运行'
     if set(active['project']).intersection(item['project']):
         return '同一项目不能同时跑'
+    for q, name in ((active, '运行项'), (item, '本项')):
+        if q.get('source') in ('范围未知', '自定义检查待识别'):
+            return name + '范围未知，单独运行'
     if category(active) == category(item) == 'heavy':
         return '已有一个大任务在跑'
     return ''
@@ -352,12 +359,18 @@ def candidate(queue):
     if not waiting or len(running) >= 2:
         return None, None
     first = waiting[0]
-    # 只越过队首的一项重任务，不能连跳、跨越开机请求或牺牲未知项目的顺序。
-    if (running and len(waiting) > 1 and first.get('project') and not first.get('yielded')
-            and category(first) == 'heavy' and conflict(running[0], first)
-            and category(waiting[1]) == 'medium' and not conflict(running[0], waiting[1])):
-        return waiting[1], first
-    return first, None
+    # 只越过连续、确定被阻挡的重任务。确认未到、资源不足或前项已让过都不是插队理由。
+    if running and running[0].get('project'):
+        active = running[0]
+        for index, item in enumerate(waiting):
+            if not item.get('project') or item.get('yielded'):
+                break
+            if category(item) == 'medium' and not conflict(active, item):
+                return item, waiting[:index]
+            if (category(item) != 'heavy' or item.get('source') in ('范围未知', '自定义检查待识别')
+                    or not conflict(active, item)):
+                break
+    return first, []
 
 
 def pair_seconds(state):
@@ -366,6 +379,28 @@ def pair_seconds(state):
         return None
     return max(0, RECOVERY - int(samples[-1][0] - state['pairSince']))
 
+
+def pair_blocker(state, recent=True):
+    if not recent or not state.get('samples'):
+        return '等待新的负载读数'
+    free = state['samples'][-1][3]
+    if free < PAIR_FREE:
+        return f'第二名额需 {PAIR_FREE} GiB，当前可用 {free:.1f} GiB'
+    if state.get('reason'):
+        return state['reason']
+    for key, label, limit in [('cpu', 'CPU', PAIR_CPU), ('disk', '最忙磁盘', PAIR_DISK)]:
+        if state.get(key) is not None and state[key] > limit:
+            return f'第二名额需{label}不超过 {limit}%'
+    seconds = pair_seconds(state)
+    if seconds is None:
+        return '等电脑有足够余量再开第二项'
+    return f'再稳定约 {seconds} 秒可开第二项' if seconds else ''
+
+
+def can_ask(state, now, free):
+    samples = state.get('samples')
+    return (free >= PAIR_FREE and samples and 0 <= now - samples[-1][0] <= 6
+            and not pair_blocker(state))
 
 def waiting_reason(state, item, recent=True):
     queue = state['queue']
@@ -380,6 +415,9 @@ def waiting_reason(state, item, recent=True):
             return why
         if item is not chosen:
             return '前面的大任务已让过一次' if chosen and chosen.get('yielded') else '按顺序等待前面的任务'
+        blocker = pair_blocker(state, recent)
+        if blocker:
+            return blocker
         if item.get('peer') != active['id']:
             return '未确认这两项并行，按顺序单独跑'
         if item.get('decision') == 'asking':
@@ -397,17 +435,13 @@ def waiting_reason(state, item, recent=True):
             if progress and progress['ready']:
                 return ''
         return gate['reason']
-    if running:
-        seconds = pair_seconds(state)
-        if seconds is None:
-            return '等电脑有足够余量再开第二项'
-        if seconds:
-            return f'再稳定约 {seconds} 秒可开第二项'
     return ''
 
 
 def pair_request(action, request, peer, sender, path=DB):
     # sender 由 CLI 核对真实父子进程，不能用面板里的终端标签充当确认凭证。
+    if action == 'ask':
+        now, _, _, free = sample()[:4]
     with transaction(path) as state:
         queue = state['queue']
         item, _ = candidate(queue)
@@ -416,6 +450,8 @@ def pair_request(action, request, peer, sender, path=DB):
                 or conflict(active, item) or not sender or item.get('requester') != sender):
             raise ValueError('配对已变更或不是原申请方；保留串行，不要重发命令')
         if action == 'ask' and 'peer' not in item:
+            if not can_ask(state, now, free):
+                raise ValueError('第二名额尚未达标，原申请继续排队')
             item.update(peer=peer, decision='asking')
         elif action in ('allow', 'deny') and item.get('peer') == peer and item.get('decision') == 'asking':
             item['decision'] = action
@@ -468,9 +504,10 @@ class Ticket:
             _, earlier = candidate(queue)
             if earlier:
                 # 真正取得第二名额才消费让行次数，运行项排在等待项之前。
-                earlier['yielded'] = True
+                for skipped in earlier:
+                    skipped['yielded'] = True
                 queue.remove(item)
-                queue.insert(queue.index(earlier), item)
+                queue.insert(queue.index(earlier[0]), item)
             item.update(running=True, runAt=time.monotonic())
             item.pop('recoveryPoints', None)
             state.pop('pairSince', None)
@@ -524,7 +561,7 @@ def status(path=DB, *, panel=False):
             for task, entry in zip(tasks, state['queue']):
                 task['ref'] = entry['id']
                 if (active and entry is next_item and entry.get('requester') and not entry.get('peer')
-                        and not conflict(active, entry)):
+                        and not conflict(active, entry) and can_ask(state, now, free)):
                     task['pairWith'] = active['id']
         # 这是此刻已有条件放行的项数，不预测下一轮采样或用户的决定。
         ready = any(task['state'] == 'queued' and not task['waitReason'] for task in tasks)

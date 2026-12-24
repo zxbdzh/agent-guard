@@ -204,8 +204,12 @@ class Admission(unittest.TestCase):
     def test_only_this_pair_gets_two_slots(self):
         a, b, c = self.start(), self.ticket('B'), self.ticket('C')
         self.assertTrue(b.poll())
+        self.assertNotIn('pairWith', g.status(self.db)['tasks'][1])
+        with self.assertRaisesRegex(ValueError, '尚未达标'):
+            self.decide(b, a)
+        self.assertIsNone(self.advance(b, 50))
         self.decide(b, a)
-        self.assertEqual(self.advance(b, 55), 50)
+        self.assertFalse(b.poll())
         self.assertIn('两个名额', c.poll())
         with patch('guard_panel.avd_status'), patch('guard_panel.job_usage', return_value={'processes': 1}):
             rows = g.status(self.db, panel=True)['tasks']
@@ -216,21 +220,24 @@ class Admission(unittest.TestCase):
         self.assertIsNone(self.advance(c, 65))
         self.assertEqual(sum(r['state']=='running' for r in g.status(self.db)['tasks']), 2)
         a.close()
-        self.decide(c, b)
+        self.assertIn('18 GiB', c.poll())
         self.assertIsNone(self.advance(c, 90))
         self.free = 19
         self.assertIsNone(self.advance(c, 145))
-        self.assertEqual(self.advance(c, 160), 155)
+        self.assertIsNone(self.advance(c, 155))
+        self.decide(c, b)
+        self.assertFalse(c.poll())
 
     def test_one_yield_and_no_repeated_allow(self):
         a, b, c, d = self.start(), self.ticket('B','go'), self.ticket('C'), self.ticket('D')
         self.assertIn('大任务', b.poll())
         self.assertTrue(c.poll())
         self.assertTrue(d.poll())
+        self.assertIsNone(self.advance(c, 50))
         self.decide(c, a)
         with self.assertRaises(ValueError):
             g.pair_request('allow', c.id, a.id, self.sender, self.db)
-        self.assertEqual(self.advance(c, 60), 50)
+        self.assertFalse(c.poll())
         self.assertEqual([q['ref'] for q in g.status(self.db)['tasks']], [a.id,c.id,b.id,d.id])
         c.close()
         self.assertIn('让过一次', d.poll())
@@ -238,6 +245,46 @@ class Admission(unittest.TestCase):
             self.decide(d, a)
         a.close()
         self.assertFalse(b.poll())
+
+    def test_multi_yield_only_consumed_on_admission_and_never_crosses_a_barrier(self):
+        a = self.start()
+        b, c, d = self.ticket('B', 'go'), self.ticket('C', 'go'), self.ticket('D')
+        for task in (b, c, d):
+            self.assertTrue(task.poll())
+        self.assertIsNone(self.advance(d, 50))
+        with g.transaction(self.db) as s:
+            self.assertFalse(any(q.get('yielded') for q in s['queue']))
+            for changes in (dict(project=None), dict(kind='avd'), dict(yielded=True),
+                            dict(kind='medium:go'), dict(service=True), dict(source='范围未知')):
+                queue = [x.copy() for x in s['queue']]
+                queue[2].update(changes)
+                # C 自身是合格中量时应选 C；无论哪种情况都不能跳过 C 直接选 D。
+                expected = 2 if changes.get('kind') == 'medium:go' else 1
+                self.assertIs(g.candidate(queue)[0], queue[expected])
+        self.decide(d, a)
+        self.free = 17
+        self.assertIn('18 GiB', d.poll())
+        self.free = 18
+        self.assertEqual(self.advance(d, 85), 85)
+        with g.transaction(self.db) as s:
+            self.assertEqual([q['id'] for q in s['queue'] if q.get('yielded')], [b.id, c.id])
+        d.close()
+        e = self.ticket('E')
+        self.assertIn('已让过', e.poll())
+        b.close()
+        self.assertIn('已让过', e.poll())
+
+    def test_ambiguous_peer_and_stale_readings_do_not_prompt(self):
+        a, b = self.start(), self.ticket('B')
+        self.assertIsNone(self.advance(b, 50))
+        self.t = 57
+        self.assertNotIn('pairWith', g.status(self.db)['tasks'][1])
+        with self.assertRaises(ValueError):
+            self.decide(b, a)
+        with g.transaction(self.db) as s:
+            s['queue'][0]['project'] = None
+        self.assertIn('运行项归属不明', b.poll())
+        self.assertTrue(g.status(self.db)['tasks'][1]['projectKnown'])
 
     def test_no_answer_denial_or_stale_answer_keeps_one_request(self):
         a, b = self.start(), self.ticket('B')
@@ -257,7 +304,6 @@ class Admission(unittest.TestCase):
     def test_load_gaps_or_incomplete_disks_restart_stability(self):
         a, b = self.start('medium:go'), self.ticket('B','cargo')
         b.poll()
-        self.decide(b, a)
         self.assertIsNone(self.advance(b, 40))
         self.t = 60
         self.assertTrue(b.poll())
@@ -269,15 +315,21 @@ class Admission(unittest.TestCase):
         self.free = 17.99
         self.assertTrue(b.poll())
         self.free = 18
-        self.assertEqual(self.advance(b, 180), 175)
+        self.assertIsNone(self.advance(b, 170))
+        with self.assertRaisesRegex(ValueError, '尚未达标'):
+            self.decide(b, a)
+        self.assertIsNone(self.advance(b, 175))
+        self.decide(b, a)
+        self.assertFalse(b.poll())
 
     def test_high_cpu_or_disk_cannot_fill_second_slot(self):
         for cpu, disk in ((45.1, 60), (45, 60.1)):
             self.t, self.cpu, self.disk = 0, cpu, disk
             a, b = self.start(), self.ticket('B')
             b.poll()
-            self.decide(b, a)
             self.assertIsNone(self.advance(b, 85))
+            with self.assertRaisesRegex(ValueError, '尚未达标'):
+                self.decide(b, a)
             a.close()
             self.assertFalse(b.poll())
             b.close()
@@ -421,10 +473,12 @@ class Admission(unittest.TestCase):
     def test_two_medium_and_stale_partner(self):
         a, b, c = self.start('medium:go'), self.ticket('B'), self.ticket('C')
         b.poll()
+        self.assertIsNone(self.advance(b, 50))
         self.decide(b, a)
-        self.assertEqual(self.advance(b, 55), 50)
+        self.assertFalse(b.poll())
         self.assertIn('两个名额', c.poll())
         a.close()
+        self.assertIsNone(self.advance(c, 85))
         g.pair_request('ask', c.id, b.id, self.sender, self.db)
         b.close()
         with self.assertRaises(ValueError):
@@ -450,10 +504,9 @@ class Admission(unittest.TestCase):
         b, c = self.ticket('B'), self.ticket('C')
         b.poll()
         c.poll()
+        self.assertIsNone(self.advance(b, 50))
         self.assertEqual(g.status(self.db)['tasks'][1]['pairWith'], a.id)
         self.decide(b, a)
-        self.assertIsNone(self.advance(b, 45))
-        self.t = 50
         with ThreadPoolExecutor(max_workers=2) as workers:
             reasons = list(workers.map(lambda q: q.poll(), (b, c)))
         self.assertFalse(reasons[0])
