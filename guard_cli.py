@@ -492,6 +492,11 @@ def run(argv, medium=False, service=False):
     ticket = Ticket('medium:' + kind if medium else kind, project=project, activity=evidence.activity,
                     service=group == 'service', requester=requester(parent=True) if project else None)
     ticket.source = evidence.source
+    if evidence.hint and project:
+        def verify():
+            return (identify(argv, requested_medium, service) == evidence and project_keys(argv, evidence) == project
+                    and workspace()[1] == head)
+        ticket.review = scope.Review(evidence, verify)
     child = job = None
     try:
         wait_for_turn(ticket, parent)

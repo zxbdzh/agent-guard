@@ -373,6 +373,19 @@ def candidate(queue):
     return first, []
 
 
+def review_peer(queue, item):
+    # 只试算这一项变成中量后的顺位。不能解除的项目冲突、独占或前序阻挡不值得询问。
+    if not item.get('project') or item.get('peer') or item.get('running'):
+        return None
+    active = next((q for q in queue if q['running']), None)
+    if not active:
+        return None
+    probe = dict(item, kind='medium:build', source='单项目类型检查')
+    if conflict(active, probe):
+        return None
+    chosen, _ = candidate([probe if q is item else q for q in queue])
+    return active['id'] if chosen is probe else None
+
 def pair_seconds(state):
     samples = state.get('samples')
     if 'pairSince' not in state or not samples:
@@ -464,6 +477,7 @@ class Ticket:
                  activity=None):
         self.activity = activity
         self.source = None
+        self.review = None
         self.project = project
         self.service = service
         self.requester = requester
@@ -477,6 +491,15 @@ class Ticket:
     def poll(self):
         if self.admitted:
             return ''
+        # 不在队列事务内请求模型、等网络或读取项目。正常串行放行永远优先。
+        verdict = self.review.result() if self.review else None
+        self.review_peer = None
+        why = self._poll(verdict)
+        if why and self.review:
+            self.review.start(self.review_peer)
+        return why
+
+    def _poll(self, verdict):
         # 性能计数器首次加载较慢，在进入 SQLite 写锁之前采集；墙上时间只用于识别并发乱序，不参与阈值判断。
         raw = sample()
         wall = raw[4] if len(raw) > 4 else time.time()
@@ -495,6 +518,13 @@ class Ticket:
                 head['frontAt'] = max(head['since'], point[0])
             observe(state, point)
             item = next(q for q in queue if q['id'] == self.id)
+            if self.review and self.review.finished and verdict is not None:
+                if verdict and review_peer(queue, item) == self.review.peer:
+                    item.update(kind='medium:' + self.kind, activity='check', source='模型建议，已核实单项目检查')
+                else:
+                    item['source'] = '范围未知'
+            elif self.review and not self.review.peer:
+                self.review_peer = review_peer(queue, item)
             reason = waiting_reason(state, item)
             if reason:
                 first = queue[0]

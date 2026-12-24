@@ -334,6 +334,88 @@ class Admission(unittest.TestCase):
             self.assertFalse(b.poll())
             b.close()
 
+    def review_ticket(self, suggest, *, project='B', verify=lambda: True):
+        with chdir(self.db.parent):
+            Path('package.json').write_text('{"scripts":{"private-name":"svelte-check --tsconfig tsconfig.json"}}')
+            Path('tsconfig.json').write_text('{}')
+            evidence = cli.identify(['npm', 'run', 'private-name'])
+        self.assertEqual(evidence.category, 'heavy')
+        item = self.ticket(project, 'build')
+        item.source = evidence.source
+        item.review = cli.scope.Review(evidence, verify, suggest)
+        return item
+
+    def test_model_rechecks_without_queue_lock_cannot_grant_or_leak(self):
+        self.free = 15
+        a = self.start()
+        calls = []
+        def suggest(summary, timeout):
+            with g.transaction(self.db) as state:
+                calls.append((summary, timeout, len(state['queue'])))
+            return {'candidate': 'single-check'}
+        b = self.review_ticket(suggest)
+        with patch('guard_scope.threading.Thread', side_effect=lambda target, daemon: type('Inline', (), {'start': staticmethod(target)})()):
+            for _ in range(3):
+                self.assertTrue(b.poll())
+        self.assertEqual(calls, [(dict(tool='npm', invocation=['svelte-check', '--tsconfig'], targets=1,
+                                       candidates=['single-check', 'unknown']), 5, 2)])
+        entry = g.status(self.db)['tasks'][1]
+        self.assertEqual(entry['category'], 'medium')
+        self.assertNotIn('pairWith', entry)
+        self.assertIn('18 GiB', entry['waitReason'])
+        self.free = 19
+        self.assertIsNone(self.advance(b, 55))
+        with g.transaction(self.db) as state:
+            self.assertNotIn('private-name', json.dumps(state))
+            self.assertNotIn('decision', state['queue'][1])
+        self.assertEqual(g.status(self.db)['tasks'][1]['pairWith'], a.id)
+
+    def test_model_hard_conflict_and_serial_turn_do_not_wait(self):
+        from threading import Event
+        started, release = Event(), Event()
+        def slow(summary, timeout):
+            started.set()
+            release.wait(2)
+            return {'candidate': 'single-check'}
+        a = self.start()
+        for project in (None, 'A'):
+            b = self.review_ticket(slow, project=project)
+            self.assertTrue(b.poll())
+            self.assertIsNone(b.review.peer)
+            b.close()
+        b = self.review_ticket(slow)
+        try:
+            self.assertTrue(b.poll())
+            self.assertTrue(started.wait(1))
+            a.close()
+            self.assertFalse(b.poll())
+            self.assertIsNone(b.review.reply)
+            self.assertEqual(g.status(self.db)['tasks'][0]['category'], 'heavy')
+        finally:
+            release.set()
+
+    def test_forged_late_or_unverified_hint_never_changes_scope(self):
+        a = self.start()
+        def offline(*_):
+            raise OSError('private-text')
+        ok = {'candidate': 'single-check'}
+        for answer, valid, late in [(dict(ok, project='X'), True, False), (dict(ok, allow=True), True, False),
+                                    ('run this command', True, False), (None, True, False),
+                                    (ok, False, False), (ok, True, True), (offline, True, False)]:
+            b = self.review_ticket(offline if answer is offline else lambda *_: answer, verify=lambda: valid)
+            with patch('guard_scope.threading.Thread') as thread:
+                self.assertTrue(b.poll())
+                if late:
+                    b.review.deadline = 0
+                thread.call_args.kwargs['target']()
+                self.assertTrue(b.poll())
+                self.assertTrue(b.poll())
+                self.assertEqual(thread.call_count, 1)
+            row = g.status(self.db)['tasks'][1]
+            self.assertEqual((row['category'], row['scope']), ('heavy', '范围未知'))
+            b.close()
+        a.close()
+
     def test_single_config_checks_need_evidence_not_a_script_label(self):
         command = ['npm.cmd', 'run', 'check']
         with chdir(self.db.parent), patch('guard_cli.subprocess.Popen') as spawn:

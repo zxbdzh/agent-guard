@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import re
 from typing import NamedTuple
+import threading
+import time
 
 
 def digest(value):
@@ -131,3 +133,54 @@ def standalone_keys(scope):
         return [digest(['directory', os.path.normcase(str(here))]), digest(['package', name.lower()])]
     except (ValueError, OSError, RuntimeError):
         return None
+
+
+def local_advisor(summary, timeout):
+    # 通用版没有联网默认值；只加载安装目录里的适配器，不搜索任务目录的插件。
+    adapter = Path(__file__).resolve().with_name('guard_local_model.py')
+    if not adapter.is_file() or adapter.is_symlink():
+        return None
+    import guard_local_model
+    if Path(guard_local_model.__file__).resolve() == adapter:
+        return guard_local_model.suggest(summary, timeout)
+
+
+class Review:
+    """每份申请只发一次。后台线程只能提交一条线索，没有票据、队列或授权入口。"""
+    def __init__(self, evidence, verify, suggest=local_advisor):
+        self.evidence, self.verify, self.suggest = evidence, verify, suggest
+        self.peer = self.reply = None
+        self.finished = False
+
+    def start(self, peer):
+        if not peer or self.peer:
+            return
+        self.peer, self.deadline = peer, time.monotonic() + 5
+        tool, checker, option = self.evidence.hint
+        summary = dict(tool=tool, invocation=[checker, option], targets=1, candidates=['single-check', 'unknown'])
+
+        def ask():
+            try:
+                result = self.suggest(summary, 5)
+                accepted = result == {'candidate': 'single-check'}
+            except Exception:
+                # 不把网关异常原文带进队列或终端。
+                accepted = False
+            self.reply = time.monotonic(), accepted
+
+        try:
+            threading.Thread(target=ask, daemon=True).start()
+        except RuntimeError:
+            self.finished = True
+
+    def result(self):
+        if not self.peer or self.finished:
+            return None
+        reply = self.reply
+        if reply is None and time.monotonic() < self.deadline:
+            return None
+        self.finished = True
+        if not reply or reply[0] > self.deadline or not reply[1]:
+            return False
+        # 只凭识别结果不能降级；用实际目标重新读取本地配置和归属。
+        return self.verify()
