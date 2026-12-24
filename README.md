@@ -98,6 +98,8 @@ Pass the executable and its arguments directly, not a whole shell line. Scripts 
 
 For example, `agent-guard classify --medium -- npx tsc --noEmit` returns `medium` / `check`. A .NET test with one project and a positive filter, or a Gradle unit test with named classes, can also qualify. A solution-wide test, a project-reference build (`tsc -b`) or an unknown script stays heavy even with `--medium`. A preview does not reserve a slot or approve parallel execution.
 
+For commands like `npm run check`, the CLI inspects `package.json` and the target configuration. Only a single type check scoped to one project qualifies as medium. Extra lifecycle scripts, project references and chained commands prevent the downgrade. Outside Git, a standalone project manifest is also required. Different directory names are not proof of isolation.
+
 ## Rules
 
 | Situation | Condition |
@@ -111,8 +113,8 @@ For example, `agent-guard classify --medium -- npx tsc --noEmit` returns `medium
 
 - **What is protected**: only newly started tasks; existing load is never ended. System suspend or interrupted sampling does not count toward the stability time.
 - **When a slot is released**: heavy and medium tasks hold their slot until the command exits; only long-running services hold it for the startup window, 15 seconds at most.
-- **Head-of-queue yield**: when the first heavy task in the queue is blocked by another heavy task or a project conflict, the next eligible medium task may run once ahead of it. The heavy task keeps its place and yields at most once.
-- **Re-check before admitting**: the launching process, working directory, Git branch and HEAD, and executable are verified again. If any changed while queued, the task is refused and not retried automatically.
+- **Limited yield**: if several consecutive, verified heavy tasks cannot run alongside the active task due to a category or project conflict, the first eligible medium task behind them can go first. Only taking the second slot counts as a yield for each task it passes. Each keeps its place and yields at most once. Tasks with unknown scope or ownership, service and VM startups, and other medium tasks cannot be skipped.
+- **Re-check before launch**: the CLI verifies the launching process, working directory, Git branch and HEAD, executable, project identity and any task definitions used for classification. If any changed while queued, the task is refused and not retried automatically.
 - **Queue contention**: before admission, the CLI retries the same request on a busy or locked database up to twice in a row, 2 seconds apart. It never replays a launched command.
 - **Process and tool limits**: managed process trees get a Windows CPU rate limit (40000 ÷ logical processors, capped at 100%). Direct calls to Go, Cargo, Gradle, CMake and Ninja are limited to 4 ways; Vitest and Jest to 2 workers. When they are called indirectly through a script, check the script's own parallelism settings separately.
 
@@ -140,7 +142,7 @@ Hook configuration fields differ between clients; point the command to `node <re
 
 ### Asking for a second slot
 
-1. In the original Agent, run `agent-guard status`. Only when a waiting item has `pairWith`, match it with the running item's `ref` and check both projects and tasks. Stay serial when a project is unclear, when both are in the same repo, or when there is a resource conflict.
+1. In the original Agent, run `agent-guard status`. An eligible waiting task only shows `pairWith` once the load conditions for a second slot have held long enough. Match it with the running task's `ref` and check both projects and tasks. Stay serial if ownership is unclear, both use the same repo, or they share outputs, ports or test data.
 2. In the original Agent, pass the two `ref`s in the order waiting item, running item and run `agent-guard pair ask waitingRef runningRef`. On success, list both tasks in the original conversation and ask the user whether to allow this parallel run.
 3. Use `pair allow` only when the user explicitly agrees for this run; use `pair deny` to refuse. No answer means no parallelism, and already-approved serial tasks still run according to the queue and yield rules. Even with approval, the [load conditions](#rules) must hold.
 
@@ -160,6 +162,8 @@ Hook configuration fields differ between clients; point the command to `node <re
 | --- | --- |
 | `tasks` | Managed tasks in order. **An empty queue does not mean the machine has no load.** |
 | `state` | `running` means holding a slot, `queued` means waiting. |
+| `projectKnown` / `scope` / `waitReason` | Whether the project was identified, the basis for classification and the current reason for waiting. |
+| `usage.samples` / `trial` | Valid observation count and a memory estimate for display only. `remainingGiB` subtracts possible growth of the active task and the expected footprint of the candidate. It does not authorize admission. |
 | `waitSeconds` / `runSeconds` | Seconds waited before entry / seconds run so far. |
 | `aheadSeconds` / `resourceSeconds` | Time waiting behind other tasks / time waiting at the front for resources. Older requests may omit these fields. |
 | `recovery` / `lastBreak` | When held, the queue head can report its recovery window, total qualifying seconds, consecutive seconds at the end, and the last interruption. |
@@ -170,7 +174,11 @@ Hook configuration fields differ between clients; point the command to `node <re
 
 ### Where the queue lives
 
-Every entry point shares `state/guard.db` under the repo directory. It holds only the queue, load samples and project digests (hashes of the Git common directory and remote URL); it stores no commands, arguments, paths, accounts or conversations.
+Every entry point shares `state/guard.db` under the repo directory. It stores the queue, load samples and digests of projects and task definitions, not raw commands, arguments, paths, accounts or conversations.
+
+`state/guard.usage.db` keeps the last 20 observations per project and task definition within 14 days. An estimate requires at least five valid observations for each task. It uses the largest sampled process-tree working sets, discounting memory already in use by the active task. Sampling can miss short peaks and count shared pages more than once. Insufficient data yields no estimate. The 18 GiB threshold does not change.
+
+No model service is included and no data is sent by default. An optional local adapter can suggest a classification only when a custom check could affect scheduling. It gets one attempt per request with a five-second timeout. The scheduler rechecks local evidence and never waits for a model to start a task in turn. A model cannot approve parallel execution.
 
 **Nothing is admitted while the queue database is unavailable; do not clear it by hand.**
 
