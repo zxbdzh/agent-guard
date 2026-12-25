@@ -604,6 +604,8 @@ def waiting_reason(state, item, recent=True, free=float('inf')):
         if item.get('decision') != 'allow':
             return '按顺序单独跑'
     else:
+        if not state.get('samples'):
+            return '等待新的负载读数'
         preferred = history_first(state) if recent else None
         if preferred:
             if item is preferred:
