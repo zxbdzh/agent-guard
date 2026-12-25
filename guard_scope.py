@@ -280,6 +280,10 @@ def script_hint(tool, args, base):
             local_entry = not forwarded and not Path(args[0]).anchor and '..' not in Path(args[0]).parts
     except (OSError, ValueError, RuntimeError):
         return base
+    if tool in POWERSHELL:
+        wrapped = _powershell_wsl(content, base, stamp)
+        if wrapped:
+            return wrapped
     call = _script_signal(tool, content, forwarded, legacy)
     if call:
         purpose = INFER_SIGNALS[call] if call in INFER_SIGNALS else SIGNALS[call][0]
@@ -309,6 +313,20 @@ def _mounted_script(name, directory):
     return directory / name
 
 
+def _shell_path(value, cwd, variables):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1]
+    variable = re.fullmatch(r'\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))((?:/.*)?)', value)
+    if variable:
+        base = variables.get(variable[1] or variable[2])
+        if base is None:
+            raise ValueError('WSL 路径变量无法核实')
+        suffix = variable[3]
+        return base if not suffix else _mounted_script(suffix[1:], base)
+    return _mounted_script(value, cwd)
+
+
 def wsl_scope(args, base, directory):
     unknown = Scope('heavy', 'command', '范围未知', base.definition)
     while len(args) >= 2 and args[0] in ('-d', '--distribution', '-u', '--user', '--cd'):
@@ -331,7 +349,7 @@ def wsl_scope(args, base, directory):
     elif (shell and len(args) > 1 and args[1].endswith('.sh')) or args[0].endswith('.sh'):
         try:
             script = args[1] if shell else args[0]
-            content, stamp = _read_script(str(_mounted_script(script, directory)))
+            content, stamp = _read_script(str(_shell_path(script, directory, {})))
         except (OSError, ValueError, RuntimeError):
             return unknown
         stamps.append(stamp)
@@ -344,29 +362,42 @@ def wsl_scope(args, base, directory):
     # 最多追两层、额外读四个脚本，覆盖批处理转交给 shell 后再调用编译脚本的情况。
     if len(content) > 131072:
         return unknown
-    bodies = [(content, directory, 0)]
+    bodies = [(content, directory, 0, {})]
     attempts = 0
-    for body, cwd, depth in bodies:
+    for body, cwd, depth, variables in bodies:
         if depth >= 2:
             continue
         for line in body.splitlines():
+            stripped = line.strip()
+            assignment = re.fullmatch(
+                r'(?:export\s+)?([A-Za-z_]\w*)=(?:"([^"]*)"|\'([^\']*)\'|(\S+))', stripped)
+            if assignment:
+                value = next(group for group in assignment.groups()[1:] if group is not None)
+                try:
+                    variables[assignment[1]] = _shell_path(value, cwd, variables)
+                except (OSError, ValueError, RuntimeError):
+                    variables.pop(assignment[1], None)
             fields = line.split()
             if fields[:1] == ['exec']:
                 fields = fields[1:]
             try:
                 if fields[:1] == ['cd']:
-                    cwd = _mounted_script(fields[1], cwd) if len(fields) == 2 else None
+                    if len(fields) == 2:
+                        cwd = _shell_path(fields[1], cwd, variables)
+                    else:
+                        cwd = None
                 elif (attempts < 4 and len(fields) > 1 and fields[0] in ('bash', 'sh')
-                      and fields[1].endswith('.sh')):
+                      and fields[1] not in ('-c', '-lc') and fields[1].endswith('.sh')):
                     attempts += 1
-                    nested, stamp = _read_script(str(_mounted_script(fields[1], cwd)))
-                    bodies.append((nested, cwd, depth + 1))
+                    script_path = _shell_path(fields[1], cwd, variables)
+                    nested, stamp = _read_script(str(script_path))
+                    bodies.append((nested, cwd, depth + 1, variables.copy()))
                     stamps.append(stamp)
             except (OSError, ValueError, RuntimeError):
                 if fields[0] == 'cd':
                     cwd = None
     call = None
-    for body, _, _ in bodies:
+    for body, _, _, _ in bodies:
         body = re.sub(r'(?m)^[ \t]*#.*', '', body)
         for command in re.finditer(r'(?m)(?:^|[;&|])[ \t]*(?:exec[ \t]+)?(?:/[\w./+-]+/)?([\w-]+)(?:[ \t]+([\w-]+))?', body):
             tool, option = command[1], command[2] or ''
@@ -412,6 +443,21 @@ def batch_wsl(argv, base):
             break
     return selected._replace(definition=digest(stamps)) if selected else base
 
+
+
+_POWERSHELL_BATCH = re.compile(
+    r'''(?im)(?:^|[;\n{|])[ \t]*(?:&[ \t]*|Start-Process(?:[ \t]+-FilePath)?[ \t]+)'''
+    r'''(?:"([^"]+?\.(?:cmd|bat))"|'([^']+?\.(?:cmd|bat))'|([^\s;|]+?\.(?:cmd|bat)))''')
+
+
+def _powershell_wsl(content, base, stamp):
+    for match in _POWERSHELL_BATCH.finditer(content):
+        name = next(value for value in match.groups() if value is not None)
+        nested = batch_wsl([name], base)
+        if nested.hint[:1] == ('wsl',):
+            return Scope('heavy', nested.activity, '脚本用途待核实',
+                         digest([base.definition, stamp, nested.definition]), nested.hint)
+    return None
 
 def inspect(argv, category, activity):
     """普通命令沿用 CLI 判定；只把能独立核对的包装命令作为单项目检查。"""

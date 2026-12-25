@@ -1676,6 +1676,36 @@ class InterpreterEvidence(unittest.TestCase):
         cmd.write_text('@wsl.exe -e cargo test\nwsl --exec cargo build --release')
         self.assertEqual(cli.identify(argv).hint, entry.hint)
 
+    def test_wsl_wrapper_chain_resolves_power_shell_batch_and_shell_variables(self):
+        self.enterContext(chdir(self.root))
+        mounted = '/mnt/' + self.root.drive[0].lower() + self.root.as_posix()[2:]
+        full = self.root / 'full'
+        full.mkdir()
+        cmd = self.root / 'build.cmd'
+        cmd.write_text(f'@wsl.exe -d Linux --exec bash {mounted}/stage.sh\n', encoding='utf-8')
+        (self.root / 'stage.sh').write_text(
+            f'repo={mounted}\ncd "$repo"\nbash full/native.sh\n', encoding='utf-8')
+        (full / 'native.sh').write_text('cargo rustc --lib\n', encoding='utf-8')
+        wrapper = self.root / 'run.ps1'
+        args = ['powershell.exe', '-NoProfile', '-File', str(wrapper)]
+        for invocation in (f"& '{cmd}'", f"Start-Process -FilePath '{cmd}'"):
+            with self.subTest(invocation=invocation):
+                wrapper.write_text(invocation + '\n', encoding='utf-8')
+                entry = cli.identify(args, medium=True)
+                self.assertEqual((entry.category, entry.activity, entry.hint),
+                                 ('heavy', 'build', ('wsl', 'compiler', 'build')))
+
+
+    def test_wsl_variable_paths_do_not_follow_unknown_values(self):
+        self.enterContext(chdir(self.root))
+        mounted = '/mnt/' + self.root.drive[0].lower() + self.root.as_posix()[2:]
+        script = self.root / 'stage.sh'
+        script.write_text('repo=$UNKNOWN\ncd "$repo"\nbash full/native.sh\n', encoding='utf-8')
+        (self.root / 'full').mkdir()
+        (self.root / 'full' / 'native.sh').write_text('cargo build\n', encoding='utf-8')
+        entry = cli.identify(['wsl', '-e', 'bash', mounted + '/stage.sh'], medium=True)
+        self.assertEqual((entry.activity, entry.hint), ('command', ()))
+
     def test_wsl_direct_inline_and_opaque_commands_stay_serial(self):
         for args, purpose in [(['-e', 'cargo', 'test', '-p', 'private'], 'test'),
                               (['--', 'bash', '-lc', 'cd /tmp && cargo build --release'], 'build'),
