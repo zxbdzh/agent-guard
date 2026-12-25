@@ -1,6 +1,7 @@
-"""受管进程树的实时工作集和历史试算。历史记录只用于展示。"""
+"""受管进程树的用量采样、历史负载和并行余量估算。"""
 from contextlib import closing
 import ctypes as c
+import json
 import os
 import sqlite3
 import subprocess
@@ -49,7 +50,7 @@ def job_memory(win, job, launcher):
             total += counters.resident
         finally:
             win.CloseHandle(handle)
-    # 不去重共享页，保守计入；短命子进程可能漏采，不能当作真实峰值或放行依据。
+    # 共享页可能重复计入，短命子进程可能漏采，不能据此降低实时门槛。
     return (total + 2**20 - 1) // 2**20, members
 
 
@@ -140,63 +141,58 @@ def measure(child, win, job, ticket):
 
 def summary(db, key, now):
     has_cpu = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_cpu'").fetchone()
-    counters = ('count(cpu),max(cpu) FROM usage LEFT JOIN usage_cpu ON sample=usage.rowid '
+    counters = ('count(cpu),max(cpu) FROM usage LEFT JOIN usage_cpu ON sample=usage.rowid AND cpu BETWEEN 0 AND 100 '
                 if has_cpu else '0,NULL FROM usage ')
     n, peak, seconds, measured, cpu = db.execute(
         'SELECT count(*),max(peak),max(seconds),' + counters +
-        'WHERE profile=? AND good=1 AND stamp BETWEEN ? AND ?', (key, now - TTL, now)).fetchone()
+        'WHERE profile=? AND good=1 AND stamp BETWEEN ? AND ? '
+        "AND typeof(peak)='integer' AND peak>0 AND typeof(seconds)='integer' AND seconds>=3",
+        (key, now - TTL, now)).fetchone()
     result = dict(samples=n, minimum=MINIMUM)
     if n >= MINIMUM:
         result.update(peakMiB=peak, maxSeconds=seconds)
         if measured >= MINIMUM:
-            # 只描述过往负载，不能代替本次范围核验、内存保护线或用户确认。
-            light = peak <= 1024 and cpu <= 10 and seconds <= 60
-            result.update(peakCpuPct=cpu, assessment='历史负载较低' if light else '历史负载需留意')
+            result.update(peakCpuPct=cpu)
+            result['assessment'] = '历史负载较低' if light(result) else '历史负载需留意'
     return result
 
 
-def annotate(info, queue, chosen, path, win, job_name, reserve):
-    """锁外试算，只读已经生成的摘要；不得更改候选、等待原因或资源计时。"""
+def light(usage):
+    return ('peakCpuPct' in usage and usage['peakMiB'] <= 1024
+            and usage['peakCpuPct'] <= 10 and usage['maxSeconds'] <= 60)
+
+
+def snapshot(path, queue_db, incoming, win, job_name):
+    """写锁外读取历史，版本和运行申请分别匹配，不能把旧搭档的增长量套到新任务。"""
     path = path.with_suffix('.usage.db')
-    rows = info['tasks']
-    profiles = [(row, item['profile']) for row, item in zip(rows, queue) if item.get('profile')]
-    if not profiles:
-        return
-    for row, _ in profiles:
-        row['usage'] = dict(samples=0, minimum=MINIMUM)
-    if chosen:
-        rows[queue.index(chosen)]['trial'] = dict(note='样本不足')
-    if not path.is_file():
-        return
+    history, growth = {}, {}
     try:
+        if not path.is_file():
+            return history, growth
+        row = queue_db.execute('SELECT data FROM guard WHERE id=1').fetchone()
+        queue = json.loads(row[0])['queue'] if row else []
+        profiles = {q.get('profile') for q in queue} | {incoming}
+        profiles.discard(None)
+        if not profiles:
+            return history, growth
         now = int(time.time())
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
-            for row, key in profiles:
-                row['usage'] = summary(db, key, now)
-        if not chosen:
-            return
+            history = {key: summary(db, key, now) for key in profiles}
+        if not queue or not queue[0]['running'] or any(q['running'] for q in queue[1:]):
+            return history, growth
         active = queue[0]
-        row = rows[queue.index(chosen)]
-        running = rows[0].get('usage', {}).get('peakMiB')
-        waiting = row.get('usage', {}).get('peakMiB')
-        if not running or not waiting:
-            row['trial'] = dict(note='样本不足')
-            return
-        row['trial'] = dict(note='运行项用量不完整')
-        job = c.c_void_p(win.OpenJobObjectW(4, False, job_name(active['id'])))
-        if not job:
-            return
-        try:
-            current = resident_mib(win, job, active['owners'][0][0])
-        finally:
-            win.CloseHandle(job)
-        if not current or current > running:
-            return
-        growth = running - current
-        left = info['availableGiB'] - (growth + waiting) / 1024
-        row['trial'] = dict(note='仅试算', remainingGiB=round(left, 2), reserveGiB=reserve,
-                            growthMiB=growth, pendingMiB=waiting, meetsReserve=left >= reserve)
-    except (AttributeError, OSError, sqlite3.Error):
-        for row, _ in profiles:
-            row.pop('usage', None)
-            row.pop('trial', None)
+        peak = history.get(active.get('profile'), {}).get('peakMiB')
+        if not peak or not (incoming or len(queue) > 1):
+            return history, growth
+        job = c.c_void_p(win.OpenJobObjectW(4, False, job_name(active.get('job', active['id']))))
+        if job:
+            try:
+                current = resident_mib(win, job, active['owners'][0][0])
+            finally:
+                win.CloseHandle(job)
+            if current:
+                # 超出历史峰值的部分已从系统可用内存扣除，不能再加回或漏算下一项。
+                growth[active['id']] = max(0, peak - current)
+    except (AttributeError, OSError, sqlite3.Error, TypeError, ValueError):
+        pass  # 用量库不可读或作业已结束，保留原来的门槛和串行路径。
+    return history, growth

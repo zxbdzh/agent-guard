@@ -1236,7 +1236,154 @@ class Admission(unittest.TestCase):
         self.assertTrue(reasons[1])
         self.assertEqual([q['state'] for q in g.status(self.db)['tasks']], ['running','running','queued'])
 
-    def test_trial_needs_both_profiles_and_never_changes_admission(self):
+    def history(self, ticket, *, peak=1024, cpu=10, seconds=60, count=5, age=0):
+        usage = cli.guard_usage
+        ticket.profile = ticket.id
+        now = int(usage.time.time()) - age
+        for _ in range(count):
+            usage.record(self.db.with_suffix('.usage.db'), ticket.profile, peak, seconds, True, now, cpu)
+
+    def test_history_prioritizes_one_verified_short_check_without_a_pair(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t):
+            a, b = self.ticket('A', 'build'), self.ticket('B', 'build')
+            c, d = self.ticket('C'), self.ticket('D')
+            c.activity, d.activity = 'test', 'check'
+            self.history(c)
+            self.history(d)
+            self.free = 9
+            for q in (a, b, c, d):
+                self.assertTrue(q.poll())
+            self.assertIsNone(self.advance(a, 15))
+            rows = g.status(self.db)['tasks']
+            self.assertIn('历史', rows[0]['waitReason'])
+            self.assertEqual([r['ref'] for r in rows if not r['waitReason']], [c.id])
+            self.assertFalse(c.poll())
+            self.free = 22
+            self.assertIsNone(self.advance(d, 55))
+            rows = g.status(self.db)['tasks']
+            self.assertTrue(rows[0]['historyFirst'])
+            self.assertFalse(any('pairWith' in r for r in rows))
+            with g.transaction(self.db) as state:
+                self.assertNotIn('_history', state)
+                self.assertNotIn('_growth', state)
+                self.assertEqual([q['id'] for q in state['queue'] if q.get('yielded')], [a.id, b.id])
+            c.close()
+            self.assertFalse(a.poll())
+            a.close()
+            self.assertFalse(b.poll())
+            self.assertTrue(d.poll())
+
+    def test_history_priority_requires_fresh_matching_light_samples_and_spare_memory(self):
+        for change in (dict(peak=1025), dict(cpu=10.1), dict(seconds=61), dict(count=4),
+                       dict(cpu=None), dict(age=cli.guard_usage.TTL+1), dict(cpu=102),
+                       dict(peak=0), dict(seconds=1), 'changed', 'tight', 'locked'):
+            with self.subTest(change=change), patch('agent_guard.time.monotonic', lambda: self.t):
+                self.db = self.db.with_name(g.uuid.uuid4().hex + '.db')
+                self.t, self.free = 0, 8.999 if change == 'tight' else 18
+                a, b = self.ticket('A', 'go'), self.ticket('B')
+                b.activity = 'test'
+                self.history(b, **(change if isinstance(change, dict) else {}))
+                if change == 'changed':
+                    b.profile = 'different'
+                self.assertTrue(a.poll())
+                self.assertTrue(b.poll())
+                self.assertIsNone(self.advance(a, 10))
+                self.t = 15
+                if change == 'locked':
+                    with g.closing(g.sqlite3.connect(self.db.with_suffix('.usage.db'))) as db:
+                        db.execute('BEGIN EXCLUSIVE')
+                        self.assertFalse(a.poll())
+                else:
+                    self.assertFalse(a.poll())
+
+    def test_history_priority_stops_at_conflicts_and_does_not_reserve_a_slot(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t):
+            a, b = self.ticket('A', 'go'), self.ticket('B')
+            b.activity = 'check'
+            self.history(b)
+            self.assertTrue(a.poll())
+            self.assertTrue(b.poll())
+            self.assertIsNone(self.advance(a, 15))
+            with g.transaction(self.db, schedule=True) as state:
+                head, check = state['queue']
+                self.assertIs(g.history_first(state), check)
+                # 两次轮询相隔不足半秒，普通队首不能误用启动项的 14 GiB 恢复规则。
+                g.observe(state, [15.1, 831, 1510, 18, {'0': [604, 1510]}])
+                self.assertIs(g.history_first(state), check)
+                self.assertTrue(g.waiting_reason(state, check, recent=False))
+                for change in (dict(project=None), dict(source='范围未知'), dict(activity='dev-build'),
+                               dict(kind='avd'), dict(service=True), dict(peer='old'), dict(yielded=True),
+                               dict(kind='medium:build'), dict(profile=b.profile)):
+                    with patch.dict(head, change):
+                        self.assertIsNone(g.history_first(state), change)
+                for change in (dict(project=['A']), dict(source='范围未知'), dict(activity='build'),
+                               dict(kind='build'), dict(service=True), dict(project=[])):
+                    with patch.dict(check, change):
+                        self.assertIsNone(g.history_first(state), change)
+                self.assertFalse(head.get('yielded'))
+            # 优先项没有响应，队首仍能按时启动。
+            self.assertEqual(self.advance(a, 30), 30)
+            self.assertFalse(b.admitted)
+
+    def test_history_leaves_room_when_a_startup_waits(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t):
+            head, costly, small = self.ticket(None, 'avd'), self.ticket('A'), self.ticket('B')
+            costly.activity = small.activity = 'test'
+            self.free = 12
+            self.history(costly, peak=4097)
+            self.history(small, peak=4096)
+            for q in (head, costly, small):
+                self.assertTrue(q.poll())
+            self.assertIsNone(self.advance(costly, 30))
+            self.assertFalse(small.poll())
+            running = g.status(self.db)['tasks'][0]
+            self.assertTrue(running['soloMedium'])
+            self.assertNotIn('historyFirst', running)
+
+    def test_history_rechecks_growth_at_ask_and_admission_but_never_blocks_serial(self):
+        a, b = self.ticket('A', 'build'), self.ticket('B')
+        self.history(a, peak=10 * 1024)
+        self.history(b, peak=1024)
+        self.assertTrue(a.poll())
+        self.assertEqual(self.advance(a, 15), 15)
+        with (patch.object(g.win, 'OpenJobObjectW', return_value=1), patch.object(g.win, 'CloseHandle'),
+              patch('guard_usage.resident_mib', return_value=1023) as current):
+            self.assertIsNone(self.advance(b, 50))
+            row = g.status(self.db)['tasks'][1]
+            self.assertNotIn('pairWith', row)
+            self.assertFalse(row['trial']['meetsReserve'])
+            self.assertEqual(row['waitReason'], '历史估算不足 8 GiB，暂不并行')
+            self.assertEqual(row['trial']['blocker'], row['waitReason'])
+            with self.assertRaisesRegex(ValueError, '尚未达标'):
+                g.pair_request('ask', b.id, a.id, self.sender, self.db)
+            current.return_value = 1024
+            row = g.status(self.db)['tasks'][1]
+            self.assertEqual(row['pairWith'], a.id)
+            self.assertTrue(row['trial']['meetsReserve'])
+            self.assertIn('未确认', b.poll())
+            self.decide(b, a)
+            current.return_value = 1023
+            self.assertIn('历史估算', b.poll())
+            a.close()
+            self.assertFalse(b.poll())
+
+    def test_history_still_budgets_pending_peak_when_active_exceeds_its_peak(self):
+        a, b = self.ticket('A', 'build'), self.ticket('B')
+        self.history(a, peak=1024)
+        self.history(b, peak=11 * 1024)
+        self.assertTrue(a.poll())
+        self.assertEqual(self.advance(a, 15), 15)
+        with (patch.object(g.win, 'OpenJobObjectW', return_value=1), patch.object(g.win, 'CloseHandle'),
+              patch('guard_usage.resident_mib', return_value=2048)):
+            self.assertIsNone(self.advance(b, 50))
+            row = g.status(self.db)['tasks'][1]
+            self.assertNotIn('pairWith', row)
+            self.assertEqual(row['waitReason'], '历史估算剩 7.0 GiB，暂不并行')
+            self.assertEqual(row['trial']['growthMiB'], 0)
+            with self.assertRaisesRegex(ValueError, '尚未达标'):
+                g.pair_request('ask', b.id, a.id, self.sender, self.db)
+
+    def test_trial_needs_both_profiles_and_never_lowers_live_limits(self):
         usage = cli.guard_usage
         a, b = self.ticket('A', 'build'), self.ticket('B')
         a.profile, b.profile = 'one', 'two'
@@ -1261,8 +1408,9 @@ class Admission(unittest.TestCase):
             self.assertTrue(row['trial']['meetsReserve'])
             self.assertNotIn('pairWith', row)
             self.assertIn('18 GiB', row['waitReason'])
-            for _ in range(2):
-                self.assertNotIn('remainingGiB', g.status(self.db)['tasks'][1]['trial'])
+            above = g.status(self.db)['tasks'][1]['trial']
+            self.assertEqual((above['growthMiB'], above['remainingGiB']), (0, 10))
+            self.assertNotIn('remainingGiB', g.status(self.db)['tasks'][1]['trial'])
         with self.assertRaises(ValueError):
             self.decide(b, a)
         self.assertTrue(b.poll())

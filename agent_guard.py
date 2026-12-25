@@ -9,6 +9,8 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 
+import guard_usage
+
 DB = Path(__file__).resolve().with_name('state') / 'guard.db'
 WINDOW, RECOVERY, NOTICE = 15, 30, 300
 FLEX_WINDOW, FLEX_TAIL = 40, 10
@@ -223,8 +225,8 @@ def observe(state, point):
         history[-1][3] = min(history[-1][3], free)
         missing = (len(point) < 5 or not point[4] or len(history[-1]) < 5
                    or point[4].keys() != history[-1][4].keys())
-        # 合并采样保留最低内存，但任何一次回到启动线，都应立即停止让行。
-        if missing or free >= STARTUP_FREE:
+        # 只有启动项等内存时，任一次回到启动线都应停止让行。普通队首不受启动线影响。
+        if missing or (head and is_startup(head) and free >= STARTUP_FREE):
             state['backfillLoad'] = False
         if missing or free < PAIR_FREE:
             state.pop('pairSince', None)
@@ -305,9 +307,12 @@ def inherited_slot(ticket_id, medium, path=DB):
 
 
 @contextmanager
-def transaction(path):
+def transaction(path, *, schedule=False, incoming=None):
     path.parent.mkdir(exist_ok=True)
     with closing(sqlite3.connect(path, timeout=1)) as db, db:
+        if schedule:
+            # 只在本轮决策使用，不能把历史快照或旧运行项的内存写入队列。
+            history, growth = guard_usage.snapshot(path, db, incoming, win, job_name)
         # 检查、入队与放行必须在同一写事务中，防止多个会话同时看到空位。
         db.execute('BEGIN IMMEDIATE')
         db.execute('CREATE TABLE IF NOT EXISTS guard(id INTEGER PRIMARY KEY, data TEXT NOT NULL)')
@@ -320,7 +325,11 @@ def transaction(path):
             pid = service['launcher'][0]
             if identity(pid) != service['launcher']:
                 del state['listeners'][key]
+        if schedule:
+            state.update(_history=history, _growth=growth)
         yield state
+        if schedule:
+            del state['_history'], state['_growth']
         data = json.dumps(state, separators=(',', ':'))
         if not row or row[0] != data:
             db.execute('INSERT OR REPLACE INTO guard VALUES (1, ?)', (data,))
@@ -350,6 +359,8 @@ def known_scope(item):
                                    '模型建议，已核实单项目检查', '模型建议，已核实构建入口')
 
 def conflict(active, item):
+    if active.get('historyFirst'):
+        return '历史负载较低的任务正在单跑'
     if active.get('soloMedium'):
         return '启动项等待期间放行的中量任务须单独运行'
     if active.get('lowMemoryTest'):
@@ -440,10 +451,29 @@ def pair_seconds(state):
     return max(0, RECOVERY - int(samples[-1][0] - state['pairSince']))
 
 
-def pair_blocker(state, recent=True):
+def estimate(state, item, free):
+    active = state['queue'][0]
+    history = state.get('_history', {})
+    waiting = history.get(item.get('profile'), {}).get('peakMiB')
+    if not waiting or not history.get(active.get('profile'), {}).get('peakMiB'):
+        return dict(note='样本不足')
+    growth = state.get('_growth', {}).get(active['id'])
+    if growth is None:
+        return dict(note='运行项用量不完整')
+    left = free - (growth + waiting) / 1024
+    result = dict(note='历史估算', remainingGiB=round(left, 2), reserveGiB=FIRST_FREE,
+                  growthMiB=growth, pendingMiB=waiting, meetsReserve=left >= FIRST_FREE)
+    if left < FIRST_FREE:
+        # 显示一位小数时也不能把不足 8 GiB 的余量报成已经达标。
+        label = f'剩 {left:.1f}' if 0 <= left and round(left, 1) < FIRST_FREE else f'不足 {FIRST_FREE}'
+        result['blocker'] = f'历史估算{label} GiB，暂不并行'
+    return result
+
+
+def pair_blocker(state, item, recent=True, free=float('inf')):
     if not recent or not state.get('samples'):
         return '等待新的负载读数'
-    free = state['samples'][-1][3]
+    free = min(free, state['samples'][-1][3])
     if free < PAIR_FREE:
         return f'第二名额需 {PAIR_FREE} GiB，当前可用 {free:.1f} GiB'
     if state.get('reason'):
@@ -451,16 +481,48 @@ def pair_blocker(state, recent=True):
     for key, label, limit in [('cpu', 'CPU', PAIR_CPU), ('disk', '最忙磁盘', PAIR_DISK)]:
         if state.get(key) is not None and state[key] > limit:
             return f'第二名额需{label}不超过 {limit}%'
+    blocker = estimate(state, item, free).get('blocker')
+    if blocker:
+        return blocker
     seconds = pair_seconds(state)
     if seconds is None:
         return '等电脑有足够余量再开第二项'
     return f'再稳定约 {seconds} 秒可开第二项' if seconds else ''
 
 
-def can_ask(state, now, free):
+def can_ask(state, item, now, free):
     samples = state.get('samples')
     return (not listener_busy(state) and free >= PAIR_FREE and samples and 0 <= now - samples[-1][0] <= 6
-            and not pair_blocker(state))
+            and not pair_blocker(state, item, free=free))
+
+
+def history_first(state):
+    """普通队首已能启动时，只允许已核实的小任务越过连续的大任务一次。"""
+    head = head_waiter(state)
+    if (not head or head['frontAt'] is None or not state.get('backfillLoad')
+            or state.get('ordinary', {}).get('reason') != '' or not state.get('_history')):
+        return None
+    now, _, _, free = state['samples'][-1][:4]
+    # 即使优先项的启动器停在轮询之间，也不能让队首一直等下去。
+    if now - head['frontAt'] >= RECOVERY:
+        return None
+    seen = set()
+    for item in state['queue']:
+        project = item.get('project')
+        if (not project or not known_scope(item) or item.get('yielded') or item.get('peer')
+                or is_startup(item) or item.get('activity') in ('dev-build', 'rebuild')):
+            break
+        usage = state['_history'].get(item.get('profile'), {})
+        if category(item) == 'medium':
+            if (seen and seen.isdisjoint(project)
+                    and (item.get('activity') in ('test', 'check') or item.get('source') == '指定包检查')
+                    and guard_usage.light(usage) and free - usage['peakMiB'] / 1024 >= FIRST_FREE):
+                return item
+            break
+        if guard_usage.light(usage):
+            break
+        seen.update(project)
+
 
 def backfill(state, *, review=False):
     """仅在启动项独自等内存时借出首个名额，不改变并行候选和确认规则。"""
@@ -480,14 +542,15 @@ def backfill(state, *, review=False):
             if review and category(q) == 'heavy' and q.get('source') == '自定义检查待识别':
                 return q
             if (category(q) == 'medium' and known_scope(q)
-                    and (q.get('activity') in ('check', 'test', 'build') or q.get('source') == '指定包检查')):
+                    and (q.get('activity') in ('check', 'test', 'build') or q.get('source') == '指定包检查')
+                    and free - state.get('_history', {}).get(q.get('profile'), {}).get('peakMiB', 0) / 1024 >= FIRST_FREE):
                 return q
         # 不把同一工程的检查移到它先前的构建或服务之前。
         seen.update(project)
     return None
 
 
-def waiting_reason(state, item, recent=True):
+def waiting_reason(state, item, recent=True, free=float('inf')):
     if listener_busy(state):
         return '监听服务负载回升，等它稳定后再启动'
     queue = state['queue']
@@ -502,7 +565,7 @@ def waiting_reason(state, item, recent=True):
             return why
         if item is not chosen:
             return '前面的大任务已让过一次' if chosen and chosen.get('yielded') else '按顺序等待前面的任务'
-        blocker = pair_blocker(state, recent)
+        blocker = pair_blocker(state, item, recent, free)
         if blocker:
             return blocker
         if item.get('peer') != active['id']:
@@ -511,10 +574,17 @@ def waiting_reason(state, item, recent=True):
             return '等你在原对话确认'
         if item.get('decision') != 'allow':
             return '按顺序单独跑'
-    elif chosen is not item:
-        if recent and backfill(state) is item:
-            return ''
-        return '按顺序等待前面的任务'
+    else:
+        preferred = history_first(state) if recent else None
+        if preferred:
+            if item is preferred:
+                return ''
+            if item is chosen:
+                return '让历史负载较低的任务先单跑一次'
+        if chosen is not item:
+            if recent and backfill(state) is item:
+                return ''
+            return '按顺序等待前面的任务'
     if not recent:
         return '等待新的负载读数'
     gate, _, _ = first_gate(state)
@@ -531,7 +601,7 @@ def pair_request(action, request, peer, sender, path=DB):
     # sender 由 CLI 核对真实父子进程，不能用面板里的终端标签充当确认凭证。
     if action == 'ask':
         now, _, _, free = sample()[:4]
-    with transaction(path) as state:
+    with transaction(path, schedule=action == 'ask') as state:
         queue = state['queue']
         item, _ = candidate(queue)
         active = next((q for q in queue if q['running']), None)
@@ -539,7 +609,7 @@ def pair_request(action, request, peer, sender, path=DB):
                 or conflict(active, item) or not sender or item.get('requester') != sender):
             raise ValueError('配对已变更或不是原申请方；保留串行，不要重发命令')
         if action == 'ask' and 'peer' not in item:
-            if not can_ask(state, now, free):
+            if not can_ask(state, item, now, free):
                 raise ValueError('第二名额尚未达标，原申请继续排队')
             item.update(peer=peer, decision='asking')
         elif action in ('allow', 'deny') and item.get('peer') == peer and item.get('decision') == 'asking':
@@ -620,7 +690,7 @@ class Ticket:
         wall = raw[4] if len(raw) > 4 else time.time()
         counters = disks()
         point = raw[:4] + [counters, wall]
-        with transaction(self.path) as state:
+        with transaction(self.path, schedule=True, incoming=self.profile) as state:
             queue = state['queue']
             if not any(q['id'] == self.id for q in queue):
                 queue.append(dict(id=self.id, kind=self.kind, owner=self.owner,
@@ -649,6 +719,11 @@ class Ticket:
                 head['frontAt'] = None
                 head.pop('recoveryPoints', None)
                 item['soloMedium'] = True
+                if not is_startup(head):
+                    # 真正启动才记一次让行。和第二名额共用标记，避免同一项被连续越过。
+                    for skipped in queue[:queue.index(item)]:
+                        skipped['yielded'] = True
+                    item['historyFirst'] = True
                 queue.remove(item)
                 queue.insert(0, item)
             elif earlier:
@@ -710,27 +785,31 @@ def status(path=DB, *, panel=False):
     else:
         raw = sample()
         now, idle, total, free = raw[:4]
-    with transaction(path) as state:
+    with transaction(path, schedule=True) as state:
         recent = state.get('samples') and 0 <= now - state['samples'][-1][0] <= 6
         head = head_waiter(state)
         gate, low, high = first_gate(state)
+        # 面板的 Argus 即时数值只作展示，不覆盖队列中实际用于放行的采样。
+        checked_free = state['samples'][-1][3] if recent else free
+        if not live:
+            checked_free = min(checked_free, free)
         tasks = [dict(kind=q['kind'], owner=q['owner'], category=category(q),
                       activity=q.get('activity'),
                       scope=q.get('source'), projectKnown=bool(q.get('project')),
-                      waitReason='' if q['running'] else waiting_reason(state, q, recent),
+                      waitReason='' if q['running'] else waiting_reason(state, q, recent, checked_free),
                       state='running' if q['running'] else 'queued',
                       waitSeconds=max(0, int(q.get('runAt', now) - q['since'])),
                       runSeconds=max(0, int(now - q.get('runAt', now))),
                       detached=bool(q['running'] and identity(q['owners'][0][0]) != q['owners'][0]))
                  for q in state['queue']]
         # 面板不提供配对入口。只有本机 CLI 返回队列引用，回传仍须核对申请方进程。
+        next_item, _ = candidate(state['queue'])
+        active = next((e for e in state['queue'] if e['running']), None)
         if not panel:
-            next_item, _ = candidate(state['queue'])
-            active = next((e for e in state['queue'] if e['running']), None)
             for task, entry in zip(tasks, state['queue']):
                 task['ref'] = entry['id']
                 if (active and entry is next_item and entry.get('requester') and not entry.get('peer')
-                        and not conflict(active, entry) and can_ask(state, now, free)):
+                        and not conflict(active, entry) and can_ask(state, entry, now, free)):
                     task['pairWith'] = active['id']
         # 这是此刻已有条件放行的项数，不预测下一轮采样或用户的决定。
         ready = any(task['state'] == 'queued' and not task['waitReason'] for task in tasks)
@@ -741,6 +820,13 @@ def status(path=DB, *, panel=False):
         if state.get('listeners'):
             info['listeners'] = [dict(owner=s['owner'], busy=s['busy']) for s in state['listeners'].values()]
         for row, entry in zip(tasks, state['queue']):
+            if entry.get('profile'):
+                row['usage'] = state['_history'].get(entry['profile'], dict(samples=0, minimum=guard_usage.MINIMUM))
+            if (active and entry is next_item and entry.get('decision') != 'deny'
+                    and not conflict(active, entry) and (entry.get('profile') or active.get('profile'))):
+                row['trial'] = estimate(state, entry, checked_free)
+            if entry.get('historyFirst'):
+                row['historyFirst'] = True
             unknown = row['category'] == 'heavy' and not known_scope(entry)
             if unknown:
                 # 展示范围与实际准入分开，旧客户端继续遵守 heavy 的保护条件。
@@ -785,12 +871,4 @@ def status(path=DB, *, panel=False):
             if entry['running'] and entry['kind'] not in ('avd', 'virtualbox'):
                 task['job'] = job_usage(entry)
         info['avd'] = avd_status()
-    # 试算是只读附注，读作业与样本库都在队列事务之外，不能改变 pairWith 或排队顺序。
-    from guard_usage import annotate
-    queue = state['queue']
-    chosen, _ = candidate(queue)
-    if (not chosen or not queue[0]['running'] or category(chosen) != 'medium'
-            or conflict(queue[0], chosen) or chosen.get('decision') == 'deny'):
-        chosen = None
-    annotate(info, queue, chosen, path, win, job_name, FIRST_FREE)
     return info
