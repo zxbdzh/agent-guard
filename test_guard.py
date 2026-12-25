@@ -175,8 +175,7 @@ class GuardTests(unittest.TestCase):
             self.assertIsNone(panel.avd_status())
     def test_panel_reads_only_the_active_job_after_unlock(self):
         a, b = g.Ticket('go', path=self.db), g.Ticket('cargo', path=self.db)
-        # 无读数时先等候，再用正常的 15 秒采样窗口放行，确保测试也经过内存检查。
-        with patch('agent_guard.observe'):
+        with patch('agent_guard.observe', return_value=''):
             self.assertEqual(a.poll(), '等待新的负载读数')
         with patch('agent_guard.sample', side_effect=[point(t) for t in (0, 5, 10, 15, 16)]):
             for _ in range(3):
