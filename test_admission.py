@@ -1325,6 +1325,80 @@ class Admission(unittest.TestCase):
             self.assertEqual(self.advance(a, 30), 30)
             self.assertFalse(b.admitted)
 
+    def test_wsl_cold_build_waits_and_lends_only_one_serial_slot(self):
+        with patch('agent_guard.time.monotonic', lambda: self.t), patch('agent_guard.memory', return_value=(64, 11)):
+            self.free = 11.16
+            head, same, other = self.ticket('A', 'wsl'), self.ticket('A'), self.ticket('B')
+            head.activity, head.source = 'build', '脚本用途待核实'
+            same.activity = other.activity = 'test'
+            self.history(head, count=4, peak=1024)
+            for q in (head, same, other):
+                self.assertTrue(q.poll())
+            self.assertIsNone(self.advance(other, 25))
+            self.assertIn('18 GiB', head.poll())
+            self.t = 30
+            self.assertTrue(same.poll())
+            self.assertFalse(other.poll())
+            row = g.status(self.db)['tasks'][0]
+            self.assertTrue(row['soloMedium'])
+            self.assertNotIn('historyFirst', row)
+            self.free = 18
+            self.assertIsNone(self.advance(head, 65))
+            other.close()
+            self.assertFalse(head.poll())
+            self.assertTrue(same.poll())
+
+    def test_serial_peak_reserve_for_wsl_and_other_commands(self):
+        for kind in ('wsl', 'build', 'medium:go'):
+            with self.subTest(kind=kind), patch('agent_guard.time.monotonic', lambda: self.t):
+                self.db = self.db.with_name(g.uuid.uuid4().hex + '.db')
+                self.t, self.free = 0, 11.16
+                head = self.ticket('A', kind)
+                head.activity = 'build'
+                self.history(head, peak=9728, cpu=None)
+                self.assertTrue(head.poll())
+                self.assertIsNone(self.advance(head, 15))
+                row = g.status(self.db)['tasks'][0]
+                self.assertEqual(row['waitReason'], '历史估算剩 1.7 GiB，暂不启动')
+                self.assertNotIn('trial', row)
+                self.free = 17.499
+                self.assertIsNone(self.advance(head, 20))
+                self.assertIn('不足 8 GiB', head.poll())
+                self.free = 17.5
+                self.assertEqual(self.advance(head, 25), 25)
+
+    def test_cold_wsl_budget_fits_smaller_hosts_and_never_applies_to_an_opaque_command(self):
+        item = dict(kind='wsl', activity='build')
+        with patch('agent_guard.memory', return_value=(16, 12)):
+            self.assertIn('12 GiB', g.solo_blocker({}, item, 11))
+            self.assertFalse(g.solo_blocker({}, item, 12))
+            item['activity'] = 'command'
+            self.assertFalse(g.solo_blocker({}, item, 10))
+
+    def test_solo_estimate_applies_after_recovery_and_expires(self):
+        head = self.ticket('A', 'build')
+        self.history(head, peak=4096)
+        self.free = 7
+        self.assertTrue(head.poll())
+        self.free = 11
+        self.assertIsNone(self.advance(head, 330))
+        self.assertIn('暂不启动', head.poll())
+        with patch('guard_usage.time.time', return_value=g.time.time()+cli.guard_usage.TTL+1):
+            self.assertFalse(head.poll())
+
+    def test_missing_active_history_cannot_bypass_an_over_budget_pending_job(self):
+        a = self.start('build')
+        b = self.ticket('B')
+        self.history(b, peak=11*1024)
+        self.assertIsNone(self.advance(b, 55))
+        row = g.status(self.db)['tasks'][1]
+        self.assertNotIn('pairWith', row)
+        self.assertIn('不足 8 GiB', row['waitReason'])
+        a.close()
+        self.assertIn('暂不启动', b.poll())
+        self.free = 19
+        self.assertEqual(self.advance(b, 60), 60)
+
     def test_history_leaves_room_when_a_startup_waits(self):
         with patch('agent_guard.time.monotonic', lambda: self.t):
             head, costly, small = self.ticket(None, 'avd'), self.ticket('A'), self.ticket('B')
@@ -1340,7 +1414,7 @@ class Admission(unittest.TestCase):
             self.assertTrue(running['soloMedium'])
             self.assertNotIn('historyFirst', running)
 
-    def test_history_rechecks_growth_at_ask_and_admission_but_never_blocks_serial(self):
+    def test_history_rechecks_growth_at_ask_and_admission_then_runs_if_it_fits_alone(self):
         a, b = self.ticket('A', 'build'), self.ticket('B')
         self.history(a, peak=10 * 1024)
         self.history(b, peak=1024)
@@ -1485,6 +1559,51 @@ class Admission(unittest.TestCase):
                 self.assertEqual(save.call_args.args[4], good)
                 self.assertEqual(save.call_args.args[2], max(v or 0 for v in values))
 
+    def test_wsl_peak_counts_host_and_only_growth_of_the_same_vm(self):
+        from unittest.mock import Mock
+        from subprocess import TimeoutExpired
+        usage = cli.guard_usage
+        ticket = self.ticket(None, 'wsl')
+        ticket.profile = 'opaque'
+        mib = 2**20
+        for base, samples, expected in [
+                ((7, 2000), [(7, 1500), (7, 11728), (7, 2500), (7, 2000)], 9740),
+                ((0, 0), [(0, 0), (9, 3000), (9, 3010), (9, 4500)], 4500),
+                ((7, 2000), [(7, 1500)] * 4, 12),
+                ((7, 2000), [(8, 5000)] * 4, None),
+                ((0, 0), [(0, 0)] * 4, None),
+                ((7, 2000), [(7, 3000), (None, None), (7, 3100), (7, 3200)], None),
+                ((None, None), [(7, 3000)] * 4, None)]:
+            child = Mock()
+            child.wait.side_effect = [TimeoutExpired('fixture', 1)] * 3 + [0]
+            meter = usage.WslMemory.__new__(usage.WslMemory)
+            meter.counters = [1, 2]
+            meter.read = Mock(side_effect=[(pid, size * mib if pid is not None else None) for pid, size in [base, *samples]])
+            meter.begin()
+            with (self.subTest(base=base, samples=samples),
+                  patch('guard_usage.resident_mib', side_effect=[12, 12, 12, 0]),
+                  patch('guard_usage.time.monotonic', side_effect=[1, 2, 3, 4, 4.5]),
+                  patch('guard_usage.record') as save):
+                self.assertEqual(usage.measure(child, g.win, 1, ticket, meter), 0)
+                args = save.call_args.args
+                self.assertEqual(args[4], expected is not None)
+                if expected is not None:
+                    self.assertEqual(args[2], expected)
+                self.assertIsNone(args[6])
+
+    def test_wsl_missing_instance_is_distinct_from_a_failed_counter(self):
+        from unittest.mock import Mock
+        meter = cli.guard_usage.WslMemory.__new__(cli.guard_usage.WslMemory)
+        meter.query, meter.counters, meter.pdh = 1, [1, 2], Mock()
+        meter.pdh.PdhCollectQueryData.return_value = -2147481643  # PDH_NO_DATA
+        def absent(counter, kind, raw):
+            raw._obj.status = 0x800007D1
+            return 0
+        meter.pdh.PdhGetRawCounterValue.side_effect = absent
+        self.assertEqual(meter.read(), (0, 0))
+        meter.pdh.PdhCollectQueryData.return_value = -1
+        self.assertEqual(meter.read(), (None, None))
+
     def test_host_job_is_queryable_when_managed(self):
         ref = os.environ.get('AGENT_GUARD_RUNNING')
         if not ref:
@@ -1515,6 +1634,61 @@ class Admission(unittest.TestCase):
 class InterpreterEvidence(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_wsl_nested_build_is_versioned_and_only_sends_fixed_signals(self):
+        self.enterContext(chdir(self.root))
+        drive = self.root.drive.rstrip(':').lower()
+        mounted = '/mnt/' + drive + self.root.as_posix()[2:]
+        (self.root / 'outer.sh').write_text(f'cd {mounted}\nbash inner.sh\n', encoding='utf-8')
+        inner = self.root / 'inner.sh'
+        inner.write_text('cargo test --locked\ncargo rustc -p private', encoding='utf-8')
+        args = ['wsl.exe', '-d', 'private', '--exec', 'bash', mounted + '/outer.sh']
+        entry = cli.identify(args, medium=True)
+        self.assertEqual((entry.category, entry.activity, entry.hint, entry.readiness),
+                         ('heavy', 'build', ('wsl', 'compiler', 'build'), ''))
+        self.assertEqual(cli.scope.intent('wsl', entry.hint[1:]), 'build')
+        self.assertIsNone(cli.project_keys(args, entry))
+        self.assertEqual(cli.identify(['wsl', '-e', mounted + '/outer.sh']).hint, entry.hint)
+        self.assertNotIn('private', str(entry))
+        self.assertEqual(cli.plan(args, {})[:2], ('wsl', args))
+        inner.write_text('cargo build', encoding='utf-8')
+        self.assertNotEqual(cli.identify(args).definition, entry.definition)
+        with self.assertRaises(ValueError):
+            cli.identify([*args, '--watch'], service=True)
+
+    def test_batch_wsl_keeps_shell_paths_local_and_budgets_nested_build(self):
+        self.enterContext(chdir(self.root))
+        mounted = '/mnt/' + self.root.drive[0].lower() + self.root.as_posix()[2:]
+        cmd = self.root / 'build.cmd'
+        cmd.write_text(f'@echo off\nwsl.exe -d Linux --exec bash {mounted}/stage.sh || exit /b 1')
+        Path('stage.sh').write_text(f'cd {mounted}\nexec bash switch.sh')
+        Path('switch.sh').write_text('bash native.sh')
+        Path('native.sh').write_text('cargo rustc --lib')
+        argv = ['cmd.exe', '/D', '/C', str(cmd)]
+        entry = cli.identify(argv, medium=True)
+        self.assertEqual((entry.category, entry.activity, entry.hint),
+                         ('heavy', 'build', ('wsl', 'compiler', 'build')))
+        self.assertEqual(cli.identify([str(cmd)]).hint, entry.hint)
+        Path('native.sh').write_text('cargo build --release')
+        self.assertNotEqual(cli.identify(argv).definition, entry.definition)
+        cmd.write_text('echo wsl.exe -e cargo build\nwsl.exe -e bash %DIR%/stage.sh')
+        self.assertFalse(cli.identify(argv).hint)
+        cmd.write_text('@wsl.exe -e cargo test\nwsl --exec cargo build --release')
+        self.assertEqual(cli.identify(argv).hint, entry.hint)
+
+    def test_wsl_direct_inline_and_opaque_commands_stay_serial(self):
+        for args, purpose in [(['-e', 'cargo', 'test', '-p', 'private'], 'test'),
+                              (['--', 'bash', '-lc', 'cd /tmp && cargo build --release'], 'build'),
+                              (['--cd', '/home/private', 'sh', 'x.sh'], 'command'),
+                              (['bash', '/home/private/build.sh'], 'command'),
+                              (['bash', '/mnt/c/../outer.sh'], 'command'),
+                              (['--shutdown'], 'command')]:
+            with self.subTest(args=args), patch('guard_scope._read_script') as read:
+                entry = cli.identify(['wsl', *args], medium=True)
+                self.assertEqual((entry.category, entry.activity), ('heavy', purpose))
+                self.assertEqual(bool(entry.hint), purpose != 'command')
+                self.assertFalse(g.known_scope(dict(kind='wsl', source=entry.source)))
+                read.assert_not_called()
 
     def test_known_command_ignores_inferred_script_purpose(self):
         with chdir(self.root):

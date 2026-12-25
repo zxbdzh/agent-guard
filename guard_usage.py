@@ -92,12 +92,77 @@ def update_peak(peak, previous, current, elapsed):
     return max(peak, min(100, pct))
 
 
-def measure(child, win, job, ticket):
+class RawCounter(c.Structure):
+    # PDH_RAW_COUNTER 的时间戳由两个 DWORD 组成。
+    _fields_ = [('status', c.c_uint32), ('stamp', c.c_uint32 * 2), ('value', c.c_longlong),
+                ('second', c.c_longlong), ('count', c.c_uint32)]
+
+
+class WslMemory:
+    """从同一次 PDH 快照读 PID 和工作集，不进入发行版，也不要求能打开受保护进程。"""
+    def __init__(self):
+        self.query = c.c_void_p()
+        self.counters = []
+        self.pid = self.base = None
+        try:
+            self.pdh = c.WinDLL('pdh')
+            if self.pdh.PdhOpenQueryW(None, None, c.byref(self.query)):
+                return
+            for name in ('ID Process', 'Working Set'):
+                handle = c.c_void_p()
+                if self.pdh.PdhAddEnglishCounterW(self.query, rf'\Process(vmmemWSL)\{name}', None, c.byref(handle)):
+                    return
+                self.counters.append(handle)
+            self.read()  # 首次加载计数器可能耗时数秒，在排队前预热。
+        except (AttributeError, OSError):
+            pass  # 缺少计数器不能影响启动或将零占用记入历史。
+
+    def begin(self):
+        try:
+            if len(self.counters) == 2:
+                self.pid, self.base = self.read()
+        except (AttributeError, OSError):
+            self.pid = self.base = None
+
+    def read(self):
+        # 全部实例都未启动时，查询会返回 PDH_NO_DATA，仍需逐项核对 NO_INSTANCE。
+        if self.pdh.PdhCollectQueryData(self.query) & 0xffffffff not in (0, 0x800007D5):
+            return None, None
+        values = []
+        for counter in self.counters:
+            raw = RawCounter()
+            if self.pdh.PdhGetRawCounterValue(counter, None, c.byref(raw)):
+                return None, None
+            if raw.status == 0x800007D1:  # PDH_CSTATUS_NO_INSTANCE，允许从未启动状态开始测量。
+                values.append(0)
+            elif raw.status in (0, 1) and raw.value > 0:
+                values.append(raw.value)
+            else:
+                return None, None
+        pid, size = values
+        return (pid, size) if bool(pid) == bool(size) else (None, None)
+
+    def growth_mib(self):
+        if self.base is None:
+            return None
+        pid, size = self.read()
+        if pid is None or (self.pid and pid != self.pid):
+            return None  # 采样中断或实例切换，不能拼接两台虚拟机的读数。
+        self.pid = pid
+        return (max(0, size - self.base) + 2**20 - 1) // 2**20
+
+    def close(self):
+        if self.query:
+            self.pdh.PdhCloseQuery(self.query)
+
+
+def measure(child, win, job, ticket, wsl=None):
     measuring = job and ticket.profile
     peak = count = 0
     good = True
     start = last = time.monotonic()
-    previous_cpu = cpu_seconds(win, job) if measuring else None
+    # Linux 编译器不属于 Windows 启动器作业，不能把它的 CPU 误报为轻负载。
+    previous_cpu = cpu_seconds(win, job) if measuring and not wsl else None
     cpu_peak = 0 if previous_cpu is not None else None
     while True:
         # 识别可能在排队时已经结束。只有采样或复核仍需进行时才定时唤醒。
@@ -113,9 +178,13 @@ def measure(child, win, job, ticket):
             now = time.monotonic()
             try:
                 value = resident_mib(win, job, os.getpid())
-                current = cpu_seconds(win, job)
-                cpu_peak = update_peak(cpu_peak, previous_cpu, current, now - last)
-                previous_cpu = current
+                if wsl:
+                    growth = wsl.growth_mib()
+                    value = value + growth if value and growth is not None else None
+                else:
+                    current = cpu_seconds(win, job)
+                    cpu_peak = update_peak(cpu_peak, previous_cpu, current, now - last)
+                    previous_cpu = current
             except (AttributeError, OSError):
                 measuring = False
                 continue
@@ -128,7 +197,12 @@ def measure(child, win, job, ticket):
     try:
         end = time.monotonic()
         # 作业计数器在进程退出后仍有效，最后不足一秒的计算也要纳入。
-        cpu_peak = update_peak(cpu_peak, previous_cpu, cpu_seconds(win, job), end - last)
+        if wsl:
+            growth = wsl.growth_mib()
+            good = good and growth is not None and bool(wsl.pid)
+            peak = max(peak, growth or 0)
+        else:
+            cpu_peak = update_peak(cpu_peak, previous_cpu, cpu_seconds(win, job), end - last)
         # 退出失败、测量断档、仍有子进程或过短均只记质量，不进入估值。
         valid = (good and not code and count >= 3 and end - last <= 3
                  and resident_mib(win, job, os.getpid()) == 0)

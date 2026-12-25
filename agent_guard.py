@@ -354,6 +354,8 @@ def category(item):
 
 
 def known_scope(item):
+    if item.get('kind') == 'wsl':
+        return False
     # 老申请没有范围证据；既不授予第二名额，也不把它算作可让行的已知重任务。
     return item.get('source') in ('命令范围', '指定包检查', '单项目类型检查', '完整构建或打包',
                                    '模型建议，已核实单项目检查', '模型建议，已核实构建入口')
@@ -362,7 +364,7 @@ def conflict(active, item):
     if active.get('historyFirst'):
         return '历史负载较低的任务正在单跑'
     if active.get('soloMedium'):
-        return '启动项等待期间放行的中量任务须单独运行'
+        return '队首等内存时放行的中量任务须单独运行'
     if active.get('lowMemoryTest'):
         return '低内存放行的局部测试须单独运行'
     if 'exclusive' in (category(active), category(item)):
@@ -451,22 +453,44 @@ def pair_seconds(state):
     return max(0, RECOVERY - int(samples[-1][0] - state['pairSince']))
 
 
+def reserve_reason(left, action):
+    # 不能把略低于 8 GiB 的读数四舍五入成已达标。
+    label = f'剩 {left:.1f}' if 0 <= left and round(left, 1) < FIRST_FREE else f'不足 {FIRST_FREE}'
+    return f'历史估算{label} GiB，暂不{action}'
+
+
+def solo_blocker(state, item, free):
+    if is_startup(item):
+        return ''
+    peak = state.get('_history', {}).get(item.get('profile'), {}).get('peakMiB')
+    if peak:
+        left = free - peak / 1024
+        return reserve_reason(left, '启动') if left < FIRST_FREE else ''
+    if item['kind'] == 'wsl' and item.get('activity') == 'build':
+        # 新脚本常常没有历史。预留 10 GiB 给编译和文件缓存，小内存机器不设不可达门槛。
+        required = max(FIRST_FREE, min(FIRST_FREE + 10, int(memory()[0] * 0.75)))
+        if free < required:
+            return f'WSL 构建样本不足，需 {required} GiB 可用内存'
+    return ''
+
+
 def estimate(state, item, free):
     active = state['queue'][0]
     history = state.get('_history', {})
     waiting = history.get(item.get('profile'), {}).get('peakMiB')
-    if not waiting or not history.get(active.get('profile'), {}).get('peakMiB'):
-        return dict(note='样本不足')
     growth = state.get('_growth', {}).get(active['id'])
-    if growth is None:
-        return dict(note='运行项用量不完整')
+    if not waiting or growth is None:
+        missing = not waiting or not history.get(active.get('profile'), {}).get('peakMiB')
+        partial = dict(note='样本不足' if missing else '运行项用量不完整')
+        # 只知道其中一项的用量也可能已超过预算，不给不完整的估算报精确余量。
+        if free - ((waiting or 0) + (growth or 0)) / 1024 < FIRST_FREE:
+            partial['blocker'] = f'已知用量扣除后不足 {FIRST_FREE} GiB，暂不并行'
+        return partial
     left = free - (growth + waiting) / 1024
     result = dict(note='历史估算', remainingGiB=round(left, 2), reserveGiB=FIRST_FREE,
                   growthMiB=growth, pendingMiB=waiting, meetsReserve=left >= FIRST_FREE)
     if left < FIRST_FREE:
-        # 显示一位小数时也不能把不足 8 GiB 的余量报成已经达标。
-        label = f'剩 {left:.1f}' if 0 <= left and round(left, 1) < FIRST_FREE else f'不足 {FIRST_FREE}'
-        result['blocker'] = f'历史估算{label} GiB，暂不并行'
+        result['blocker'] = reserve_reason(left, '并行')
     return result
 
 
@@ -504,7 +528,7 @@ def history_first(state):
         return None
     now, _, _, free = state['samples'][-1][:4]
     # 即使优先项的启动器停在轮询之间，也不能让队首一直等下去。
-    if now - head['frontAt'] >= RECOVERY:
+    if now - head['frontAt'] >= RECOVERY or solo_blocker(state, head, free):
         return None
     seen = set()
     for item in state['queue']:
@@ -525,15 +549,20 @@ def history_first(state):
 
 
 def backfill(state, *, review=False):
-    """仅在启动项独自等内存时借出首个名额，不改变并行候选和确认规则。"""
+    """队首仅因内存不足等待时借出首个名额，不改变并行候选和确认规则。"""
     head = head_waiter(state)
-    if (listener_busy(state) or not head or not is_startup(head) or head['frontAt'] is None or not state.get('samples')
+    if (listener_busy(state) or not head or head['frontAt'] is None or not state.get('samples')
             or not state.get('backfillLoad') or any(q['running'] for q in state['queue'])
             or state.get('ordinary', {}).get('reason') != ''):
         return None
     now, _, _, free = state['samples'][-1][:4]
     # 每次单跑结束都留一整段恢复时间。达到启动线时，即使还在恢复也优先等队首。
-    if not FIRST_FREE <= free < STARTUP_FREE or now - head['frontAt'] < RECOVERY:
+    if free < FIRST_FREE or now - head['frontAt'] < RECOVERY:
+        return None
+    if is_startup(head):
+        if free >= STARTUP_FREE:
+            return None
+    elif not head.get('project') or not solo_blocker(state, head, free):
         return None
     seen = set()
     for q in state['queue']:
@@ -543,7 +572,7 @@ def backfill(state, *, review=False):
                 return q
             if (category(q) == 'medium' and known_scope(q)
                     and (q.get('activity') in ('check', 'test', 'build') or q.get('source') == '指定包检查')
-                    and free - state.get('_history', {}).get(q.get('profile'), {}).get('peakMiB', 0) / 1024 >= FIRST_FREE):
+                    and not solo_blocker(state, q, free)):
                 return q
         # 不把同一工程的检查移到它先前的构建或服务之前。
         seen.update(project)
@@ -588,6 +617,11 @@ def waiting_reason(state, item, recent=True, free=float('inf')):
     if not recent:
         return '等待新的负载读数'
     gate, _, _ = first_gate(state)
+    if not running:
+        free = min(free, state['samples'][-1][3])
+        blocker = solo_blocker(state, item, free)
+        if free >= FIRST_FREE and blocker:
+            return blocker
     if gate.get('reason'):
         if not running and head_waiter(state) is item and gate.get('held'):
             progress = recovery_progress(item, state['samples'][-1][0])
@@ -713,13 +747,14 @@ class Ticket:
                 return reason
             _, earlier = candidate(queue)
             if not queue[0]['running'] and item is not queue[0]:
+                earlier_priority = history_first(state) is item
                 # 同一写事务内，只有通过单跑检查的任务能走到这里。暂停队首的资源等待计时。
                 head = queue[0]
                 head['priorResource'] = head.get('priorResource', 0) + max(0, point[0] - head['frontAt'])
                 head['frontAt'] = None
                 head.pop('recoveryPoints', None)
                 item['soloMedium'] = True
-                if not is_startup(head):
+                if earlier_priority:
                     # 真正启动才记一次让行。和第二名额共用标记，避免同一项被连续越过。
                     for skipped in queue[:queue.index(item)]:
                         skipped['yielded'] = True
@@ -841,7 +876,8 @@ def status(path=DB, *, panel=False):
             end = now if entry['frontAt'] is None else entry['frontAt']
             ahead = min(row['waitSeconds'], max(0, int(end - entry['since'] - entry.get('priorResource', 0))))
             row.update(aheadSeconds=ahead, resourceSeconds=row['waitSeconds']-ahead)
-            if entry is head and not listener_busy(state) and recent and gate.get('held'):
+            if (entry is head and not listener_busy(state) and recent and gate.get('held')
+                    and not solo_blocker(state, head, checked_free)):
                 row['recovery'] = recovery_progress(head, state['samples'][-1][0])
                 row['lastBreak'] = head.get('lastBreak')
     if panel:

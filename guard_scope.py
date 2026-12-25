@@ -125,6 +125,11 @@ def intent(tool, call):
             return 'build'
         if call in PACKS:
             return 'package'
+    if tool == 'wsl':
+        if call == ('compiler', 'build'):
+            return 'build'
+        if call in INFER_SIGNALS:
+            return 'infer'
     if tool in SCRIPTS:
         if call in SIGNALS:
             return SIGNALS[call][0]
@@ -292,6 +297,122 @@ def script_hint(tool, args, base):
         return Scope('heavy', purpose, '脚本用途待核实', digest([base.definition, stamp]), (tool, *call), readiness)
     return base
 
+
+def _mounted_script(name, directory):
+    # 仅映射默认的 /mnt/<盘符>/；绝不访问 Linux 共享路径、解释变量或跟随链接。
+    match = re.fullmatch(r'/mnt/([a-zA-Z])/(.+)', name)
+    if match:
+        directory, name = Path(match[1] + ':/'), match[2]
+    if (not directory or not re.fullmatch(r'[\w./+ -]+', name) or name.startswith('/')
+            or '..' in name.split('/')):
+        raise ValueError('WSL 脚本路径无法在本机核实')
+    return directory / name
+
+
+def wsl_scope(args, base, directory):
+    unknown = Scope('heavy', 'command', '范围未知', base.definition)
+    while len(args) >= 2 and args[0] in ('-d', '--distribution', '-u', '--user', '--cd'):
+        if args[0] == '--cd':
+            directory = None
+            if args[1].startswith('/mnt/'):
+                try:
+                    directory = _mounted_script(args[1], None)
+                except ValueError:
+                    pass
+        args = args[2:]
+    if args and args[0] in ('-e', '--exec', '--'):
+        args = args[1:]
+    if not args:
+        return unknown
+    stamps = []
+    shell = args[0].rsplit('/', 1)[-1] in ('bash', 'sh')
+    if shell and len(args) > 2 and args[1] in ('-c', '-lc'):
+        content = args[2]
+    elif (shell and len(args) > 1 and args[1].endswith('.sh')) or args[0].endswith('.sh'):
+        try:
+            script = args[1] if shell else args[0]
+            content, stamp = _read_script(str(_mounted_script(script, directory)))
+        except (OSError, ValueError, RuntimeError):
+            return unknown
+        stamps.append(stamp)
+    elif not shell:
+        tool = args[0].rsplit('/', 1)[-1]
+        option = args[1] if len(args) > 1 else ''
+        content = tool + ' ' + option if re.fullmatch(r'[\w-]+', tool) and re.fullmatch(r'[\w-]*', option) else ''
+    else:
+        return unknown
+    # 最多追两层、额外读四个脚本，覆盖批处理转交给 shell 后再调用编译脚本的情况。
+    if len(content) > 131072:
+        return unknown
+    bodies = [(content, directory, 0)]
+    attempts = 0
+    for body, cwd, depth in bodies:
+        if depth >= 2:
+            continue
+        for line in body.splitlines():
+            fields = line.split()
+            if fields[:1] == ['exec']:
+                fields = fields[1:]
+            try:
+                if fields[:1] == ['cd']:
+                    cwd = _mounted_script(fields[1], cwd) if len(fields) == 2 else None
+                elif (attempts < 4 and len(fields) > 1 and fields[0] in ('bash', 'sh')
+                      and fields[1].endswith('.sh')):
+                    attempts += 1
+                    nested, stamp = _read_script(str(_mounted_script(fields[1], cwd)))
+                    bodies.append((nested, cwd, depth + 1))
+                    stamps.append(stamp)
+            except (OSError, ValueError, RuntimeError):
+                if fields[0] == 'cd':
+                    cwd = None
+    call = None
+    for body, _, _ in bodies:
+        body = re.sub(r'(?m)^[ \t]*#.*', '', body)
+        for command in re.finditer(r'(?m)(?:^|[;&|])[ \t]*(?:exec[ \t]+)?(?:/[\w./+-]+/)?([\w-]+)(?:[ \t]+([\w-]+))?', body):
+            tool, option = command[1], command[2] or ''
+            signal = _invocation_signal(tool, option)
+            if (tool == 'cargo' and option in ('rustc', 'ndk', 'b', 'run', 'r')) or tool in ('make', 'ninja'):
+                signal = ('compiler', 'build')
+            if signal == ('compiler', 'build') or not call:
+                call = signal
+    if not call:
+        return unknown
+    purpose = INFER_SIGNALS.get(call, 'build')
+    return Scope('heavy', purpose, '脚本用途待核实', digest([base.definition, stamps]), ('wsl', *call))
+
+
+def batch_wsl(argv, base):
+    args = argv
+    if Path(argv[0]).stem.lower() == 'cmd':
+        args = argv[1:]
+        if args and args[0].lower() == '/d':
+            args = args[1:]
+        if len(args) < 2 or args[0].lower() != '/c':
+            return base
+        args = args[1:]
+    if Path(args[0]).suffix.lower() not in ('.cmd', '.bat'):
+        return base
+    try:
+        body, stamp = _read_script(args[0])
+    except (OSError, ValueError, RuntimeError):
+        return base
+    # 批处理可能切目录，不推断相对路径。只核对前四条明确的 WSL 调用，优先为构建留预算。
+    selected, stamps, attempts = None, [stamp], 0
+    for line in body.splitlines():
+        words = line.split()
+        if not words or words[0].lower().removeprefix('@') not in ('wsl', 'wsl.exe'):
+            continue
+        attempts += 1
+        nested = wsl_scope(words[1:], base, directory=None)
+        if nested.hint:
+            stamps.append(nested.definition)
+            if selected is None or nested.activity == 'build':
+                selected = nested
+        if attempts >= 4:
+            break
+    return selected._replace(definition=digest(stamps)) if selected else base
+
+
 def inspect(argv, category, activity):
     """普通命令沿用 CLI 判定；只把能独立核对的包装命令作为单项目检查。"""
     tool = Path(argv[0]).stem.lower()
@@ -300,6 +421,10 @@ def inspect(argv, category, activity):
     if category == 'medium' and tool in ('go', 'cargo') and activity == 'command':
         source = '指定包检查'
     base = Scope(category, activity, source, digest(argv))
+    if tool == 'wsl':
+        return wsl_scope(args, base, Path.cwd())
+    if category == 'heavy' and tool not in MANAGERS and (tool == 'cmd' or Path(argv[0]).suffix.lower() in ('.cmd', '.bat')):
+        return batch_wsl(argv, base)
     if category == 'service' and tool not in MANAGERS:
         return base
     if tool in SCRIPTS and category == 'heavy' and activity == 'command':

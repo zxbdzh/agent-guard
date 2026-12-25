@@ -94,7 +94,7 @@ def plan(argv, environ):
         if len(args) > offset and args[offset] in ('jest', 'vitest') and (offset > 1 or tool != 'npm'):
             name, inner, _ = plan(args[offset:], environ)
             return name, args[:offset] + inner, env
-    kind = 'build'
+    kind = 'wsl' if tool == 'wsl' else 'build'
     if tool == 'go':
         kind = 'go'
         if len(args) > 1 and args[1] in ('build', 'test', 'install', 'generate', 'vet', 'list'):
@@ -257,6 +257,10 @@ def workload(argv, medium, service):
         raise ValueError('缺少可执行程序')
     # 只推断范围明确的调用；不解释用户脚本、不把完整打包降成局部测试。
     tool, args = Path(argv[0]).stem.lower(), [a.lower() for a in argv[1:]]
+    if tool == 'wsl':
+        if service:
+            raise ValueError('WSL 内的服务无法核实就绪状态，请按普通任务执行')
+        return 'heavy'
     heavy = any(re.search(r'(?:^|:)(?:build|assemble\w*|bundle\w*|package\w*|publish\w*|dist|pack|release|e2e|test:all|--release|--all|--workspace|--all-targets)(?:$|:)', a)
                 or '...' in a or '*' in a for a in args)
     if tool in ('electron-builder', 'pyinstaller') or heavy:
@@ -418,6 +422,9 @@ def project_dir(argv):
 
 
 def project_keys(argv, evidence=None):
+    if Path(argv[0]).stem.lower() == 'wsl' or (evidence and evidence.hint[:1] == ('wsl',)):
+        # 只用发起仓库维护同项目排队顺序。Linux 路径不能证明执行范围或获得并行资格。
+        argv = argv[:1]
     # 不记录项目路径或仓库地址。工作树的公共目录相同；另一个副本尽量按同源合并。
     if any(os.getenv(key) for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR')):
         return None
@@ -495,6 +502,8 @@ def run(argv, medium=False, service=False):
     requested_medium = medium
     medium = group != 'heavy'
     kind, args, env = plan(argv, os.environ)
+    if evidence.hint[:1] == ('wsl',):
+        kind = 'wsl'
     args[0] = resolve(args[0])
     validate(args)
     slot = env.get('AGENT_GUARD_RUNNING')
@@ -542,8 +551,10 @@ def run(argv, medium=False, service=False):
                 or current.st_size != executable.st_size or identity(parent[0]) != parent):
             raise ValueError('重编译排队期间项目、入口或发起进程变化，请重新启动开发服务')
 
-    child = job = session = ready_file = None
+    child = job = session = ready_file = wsl = None
     try:
+        if kind == 'wsl' and ticket.profile:
+            wsl = guard_usage.WslMemory()
         wait_for_turn(ticket, parent)
         current = Path(args[0]).stat()
         latest, current_head = workspace()
@@ -566,6 +577,8 @@ def run(argv, medium=False, service=False):
             session = tempfile.TemporaryDirectory(prefix='agent-guard-', ignore_cleanup_errors=True)
             ready_file = Path(session.name) / 'ready'
             env['AGENT_GUARD_READY_FILE'] = str(ready_file)
+        if wsl:
+            wsl.begin()
         child = subprocess.Popen(args, env=env)
         ticket.track(child.pid)
         if evidence.readiness:
@@ -578,8 +591,10 @@ def run(argv, medium=False, service=False):
                 return child.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 ticket.close()
-        return guard_usage.measure(child, win, job, ticket)
+        return guard_usage.measure(child, win, job, ticket, wsl)
     finally:
+        if wsl:
+            wsl.close()
         if session:
             session.cleanup()
         if job:

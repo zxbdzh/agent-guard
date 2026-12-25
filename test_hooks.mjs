@@ -12,6 +12,8 @@ const block = [
   'rtk go build ./cmd/app', 'agent-guard status; pnpm test', 'pnpm exec vitest run a.test.ts',
   'hc run --bg --name app -- npm run dev', 'cmd /c "gradlew.bat assembleDebug"',
   'pwsh -NoProfile -Command "dotnet publish"', 'bash -lc "cargo check"',
+  'wsl.exe -d Linux --exec cargo rustc --lib', 'wsl -e bash -lc "cd /tmp && cargo build"',
+  'wsl --cd /tmp -- go test ./pkg',
   'GOMAXPROCS=2 go test .', 'cmake --build out', 'ninja -C out',
   'python -m pytest -k case', 'npm run typecheck', 'npm run dev | tee out',
   'agent-guard run -- go build; npm run build', 'node --test a.js',
@@ -21,6 +23,8 @@ const block = [
 const pass = [
   'git status', 'rg "pnpm run build" file', 'agent-guard status', 'go version',
   'agent-guard run -- go tool mygo dev -background', 'go tool mygo version',
+  'wsl --list --running', 'wsl -d Linux --exec bash -lc "free -h"', 'wsl --status',
+  'agent-guard run -- wsl -e cargo build',
   'cargo --version', 'npm ls vite', 'npm run', 'ninja --version', 'cmake -S . -B build',
   'agent-guard run -- go test .', 'hc run --bg -- agent-guard run --medium -- npm run dev',
   'agent-guard classify --medium -- dotnet test Core.csproj --filter Name=Smoke', 'agent-guard classify -- npx tsc --noEmit',

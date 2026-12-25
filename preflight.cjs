@@ -12,6 +12,13 @@ function classify(words, depth) {
   if (!bin || bin === 'agent-guard' || args.includes('--help') || args.includes('--version') ||
       (args.length === 1 && /^-[hv]$/.test(args[0]))) return;
   if (bin === 'node' && (args.includes('--check') || args.includes('-c'))) return;
+  if (bin === 'wsl' && depth < 4) {
+    let i = 0;
+    while (['-d','--distribution','-u','--user','--cd'].includes(args[i])) i += 2;
+    if (['-e','--exec','--'].includes(args[i])) i++;
+    if (i < args.length && !args[i].startsWith('-')) return classify(words.slice(i), depth+1);
+    return;
+  }
   if (bin === "hc" && args[0] === "run") {
     const n = args.indexOf("--");
     if (n >= 0 && !args.slice(1,n).includes("--on")) return classify(words.slice(n+1), depth);
@@ -27,7 +34,7 @@ function classify(words, depth) {
   const has = pattern => args.some(v => pattern.test(v));
   if (bin === 'go' && args[0] === 'tool' && args[1] === 'mygo' && args[2] === 'dev') return ordinary;
   if (bin === 'go' && has(/^(build|test|install|generate|vet)$/)) return ordinary;
-  if (bin === 'cargo' && has(/^(build|b|test|t|run|r|check|c|bench|clippy|install|doc|nextest|tauri)$/)) return ordinary;
+  if (bin === 'cargo' && has(/^(build|b|test|t|run|r|check|c|bench|clippy|rustc|ndk|install|doc|nextest|tauri)$/)) return ordinary;
   if (bin === 'cmake' && has(/^(--build|--install|--workflow)$/)) return ordinary;
   if (bin === 'java' && /^(?:-cp|-classpath|--class-path)$/.test(args[0]) && args[2] === 'org.gradle.launcher.gradlemain') return ordinary;
   if (/^(gradle|gradlew|mvn|mvnw)$/.test(bin) && has(/^(?!help$|tasks$|properties$|projects$|dependencies$|--|-)./)) return ordinary;
