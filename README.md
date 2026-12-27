@@ -109,7 +109,7 @@ For commands like `npm run check`, the CLI inspects `package.json` and the targe
 | Load protection | Trigger a hold when average CPU reaches 70% or the busiest physical disk averages at least 95% busy over 15 seconds. |
 | Recover | CPU ≤ 60% and memory at or above the applicable start threshold for 30 consecutive seconds. If disk protection was triggered, the busiest disk must also be ≤ 80%. |
 | Alternative for the first slot | If no task is running and the queue head has waited at least 5 minutes, its last 40 seconds must include 30 seconds at CPU ≤ 60%, including the last 10 uninterrupted. Throughout: CPU < 70%, memory at or above the applicable start threshold, busiest disk ≤ 80%, no missing samples. This never opens a second slot. |
-| Open a second slot | 15-second CPU ≤ 45%, busiest disk ≤ 60%, available memory ≥ 18 GiB for 30 consecutive seconds; only one heavy plus one medium, or two medium, in different projects and with approval for this run |
+| Open a second slot | 15-second CPU ≤ 45%, busiest disk ≤ 60%, available memory ≥ 18 GiB (14 GiB for two verified light tests or checks) for 30 consecutive seconds; only one heavy plus one medium, or two medium, in different projects and with approval for this run |
 
 - **What is protected**: only newly started tasks; existing load is never ended. System suspend or interrupted sampling does not count toward the stability time.
 - **Heavy and medium tasks** normally hold their slot until exit. Built-in servers such as `python -m http.server` hold a startup slot for up to 15 seconds.
@@ -183,7 +183,7 @@ Hook configuration fields differ between clients; point the command to `node <re
 
 Every entry point shares `state/guard.db` under the repo directory. It stores the queue, load samples and digests of projects and task definitions, not raw commands, arguments, paths, accounts or conversations.
 
-`state/guard.usage.db` keeps the last 20 observations per project and task definition within 14 days. Each job needs five valid memory samples before its peak is used. Sampling can miss short peaks and count shared pages more than once. Parallel admission still needs 18 GiB available.
+`state/guard.usage.db` keeps the last 20 observations per project and task definition within 14 days. Each job needs five valid memory samples before its peak is used. Sampling can miss short peaks and count shared pages more than once. Two medium tests or checks in separate projects qualify for the 14 GiB threshold only with current job usage and at least five valid CPU and memory observations each, peaks at or below 1 GiB and 10% CPU, and durations up to 60 seconds. All other pairs require 18 GiB. The two 30-second windows are independent. Both require approval for this pair.
 
 **WSL builds** run through `agent-guard run -- wsl.exe -d Ubuntu --exec cargo build`. The guard recognizes direct commands, simple shell commands, scripts on mounted drives and local batch files that invoke them explicitly. It reads only local fixed disks and follows up to two more script levels. Without sufficient history, recognized builds require 18 GiB available, capped at 75% of physical RAM rounded down with an 8 GiB floor. The launching repository preserves queue order. WSL jobs run alone because Linux writes cannot be verified. Dynamic commands may hide a build.
 

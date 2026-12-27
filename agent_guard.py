@@ -18,6 +18,7 @@ FIRST_FREE = 8  # GiB，普通任务的首个名额，不下调服务和虚拟�
 STARTUP_HOLD, STARTUP_FREE = 12, 14
 BUSY, COOL = 70, 60
 PAIR_CPU, PAIR_DISK, PAIR_FREE = 45, 60, 18
+LIGHT_PAIR_FREE = 14
 DISK_BUSY, DISK_COOL = 95, 80
 win = c.WinDLL('kernel32', use_last_error=True)
 win.OpenProcess.restype = c.c_void_p
@@ -217,6 +218,7 @@ def observe(state, point):
             # 重启、睡眠或采样中断都不能沿用旧窗口。
             history.clear()
             state.pop('pairSince', None)
+            state.pop('lightPairSince', None)
             for gate, _, _ in gates:
                 gate.pop('coolSince', None)
     if history and now - history[-1][0] < 0.5:
@@ -230,6 +232,8 @@ def observe(state, point):
             state['backfillLoad'] = False
         if missing or free < PAIR_FREE:
             state.pop('pairSince', None)
+        if missing or free < LIGHT_PAIR_FREE:
+            state.pop('lightPairSince', None)
         if head and head.get('recoveryPoints') and (missing or free < minimum):
             head.pop('recoveryPoints')
             head['lastBreak'] = f'内存低于 {minimum} GB' if free < minimum else '磁盘读数不全'
@@ -272,11 +276,13 @@ def observe(state, point):
     if head and active.get('held'):
         recovery_sample(head, now, cpu, free, disk if complete else None)
     # 放行与展示分开：缺盘、计数回退、超线都不能沿用上一段的稳定时间。
-    if (not listener_busy(state) and not state['reason'] and complete and disk is not None and disk <= PAIR_DISK
-            and cpu <= PAIR_CPU and free >= PAIR_FREE):
-        state.setdefault('pairSince', now)
-    else:
-        state.pop('pairSince', None)
+    stable = (not listener_busy(state) and not state['reason'] and complete and disk is not None
+              and disk <= PAIR_DISK and cpu is not None and cpu <= PAIR_CPU)
+    for key, minimum in (('pairSince', PAIR_FREE), ('lightPairSince', LIGHT_PAIR_FREE)):
+        if stable and free >= minimum:
+            state.setdefault(key, now)
+        else:
+            state.pop(key, None)
     return active['reason']
 
 
@@ -446,11 +452,27 @@ def review_peer(state, item):
         return peer['id'] if chosen is peer and not conflict(probe, peer) else None
     return active['id'] if chosen is probe and not conflict(active, probe) else None
 
-def pair_seconds(state):
+def pair_minimum(state, item):
+    # 只放宽两个已核实局部测试/检查的内存线。当前作业读数缺失或任一份历史失效，退回普通窗口。
+    queue = state['queue']
+    if not item or not queue or not queue[0]['running'] or conflict(queue[0], item):
+        return PAIR_FREE
+    if queue[0]['id'] not in state.get('_growth', {}):
+        return PAIR_FREE
+    history = state.get('_history', {})
+    for task in (queue[0], item):
+        if (category(task) != 'medium' or task.get('activity') not in ('test', 'check')
+                or not guard_usage.light(history.get(task.get('profile'), {}))):
+            return PAIR_FREE
+    return LIGHT_PAIR_FREE
+
+
+def pair_seconds(state, minimum=PAIR_FREE):
     samples = state.get('samples')
-    if 'pairSince' not in state or not samples:
+    key = 'lightPairSince' if minimum == LIGHT_PAIR_FREE else 'pairSince'
+    if key not in state or not samples:
         return None
-    return max(0, RECOVERY - int(samples[-1][0] - state['pairSince']))
+    return max(0, RECOVERY - int(samples[-1][0] - state[key]))
 
 
 def reserve_reason(left, action):
@@ -498,8 +520,9 @@ def pair_blocker(state, item, recent=True, free=float('inf')):
     if not recent or not state.get('samples'):
         return '等待新的负载读数'
     free = min(free, state['samples'][-1][3])
-    if free < PAIR_FREE:
-        return f'第二名额需 {PAIR_FREE} GiB，当前可用 {free:.1f} GiB'
+    minimum = pair_minimum(state, item)
+    if free < minimum:
+        return f'第二名额需 {minimum} GiB，当前可用 {free:.1f} GiB'
     if state.get('reason'):
         return state['reason']
     for key, label, limit in [('cpu', 'CPU', PAIR_CPU), ('disk', '最忙磁盘', PAIR_DISK)]:
@@ -508,7 +531,7 @@ def pair_blocker(state, item, recent=True, free=float('inf')):
     blocker = estimate(state, item, free).get('blocker')
     if blocker:
         return blocker
-    seconds = pair_seconds(state)
+    seconds = pair_seconds(state, minimum)
     if seconds is None:
         return '等电脑有足够余量再开第二项'
     return f'再稳定约 {seconds} 秒可开第二项' if seconds else ''
@@ -516,7 +539,7 @@ def pair_blocker(state, item, recent=True, free=float('inf')):
 
 def can_ask(state, item, now, free):
     samples = state.get('samples')
-    return (not listener_busy(state) and free >= PAIR_FREE and samples and 0 <= now - samples[-1][0] <= 6
+    return (not listener_busy(state) and samples and 0 <= now - samples[-1][0] <= 6
             and not pair_blocker(state, item, free=free))
 
 
@@ -772,6 +795,7 @@ class Ticket:
             item.update(running=True, runAt=time.monotonic())
             item.pop('recoveryPoints', None)
             state.pop('pairSince', None)
+            state.pop('lightPairSince', None)
         self.admitted = True
         return ''
 
@@ -792,6 +816,7 @@ class Ticket:
                 listener['busy'] = busy
                 if busy:
                     state.pop('pairSince', None)
+                    state.pop('lightPairSince', None)
 
     def close(self, *, listening=False):
         with transaction(self.path) as state:
@@ -852,7 +877,8 @@ def status(path=DB, *, panel=False):
         ready = any(task['state'] == 'queued' and not task['waitReason'] for task in tasks)
         info = dict(availableGiB=round(free, 2), cpu15s=state['cpu'] if recent else None,
                     disk15s=state.get('disk') if recent else None,
-                    maxTasks=2, readyTasks=int(ready), pairWait=pair_seconds(state) if recent else None,
+                    maxTasks=2, readyTasks=int(ready), pairFree=pair_minimum(state, next_item),
+                    pairWait=pair_seconds(state, pair_minimum(state, next_item)) if recent else None,
                     samplingReason=gate.get('reason') if recent else None, tasks=tasks)
         if state.get('listeners'):
             info['listeners'] = [dict(owner=s['owner'], busy=s['busy']) for s in state['listeners'].values()]
@@ -892,7 +918,7 @@ def status(path=DB, *, panel=False):
                         diskTicks=disks() if info['disk15s'] is None else {})
         info.update(gate=None,
                     limits=dict(memoryLow=high, memoryHigh=high, memoryHold=low, cpuHigh=BUSY, cpuLow=COOL,
-                                pairCpu=PAIR_CPU, pairDisk=PAIR_DISK, pairFree=PAIR_FREE,
+                                pairCpu=PAIR_CPU, pairDisk=PAIR_DISK, pairFree=info['pairFree'],
                                 flexWindow=FLEX_WINDOW, flexTail=FLEX_TAIL,
                                 diskHigh=DISK_BUSY, diskLow=DISK_COOL, windowSeconds=WINDOW,
                                 recoverySeconds=RECOVERY))

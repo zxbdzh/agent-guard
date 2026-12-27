@@ -1414,6 +1414,48 @@ class Admission(unittest.TestCase):
             self.assertTrue(running['soloMedium'])
             self.assertNotIn('historyFirst', running)
 
+    def test_light_pair_has_separate_window_and_needs_current_evidence_and_consent(self):
+        self.free = 14
+        a, b = self.ticket('A'), self.ticket('B')
+        a.activity, b.activity = 'test', 'check'
+        self.history(a)
+        self.history(b, count=4)
+        self.assertTrue(a.poll())
+        self.assertEqual(self.advance(a, 15), 15)
+        with (patch.object(g.win, 'OpenJobObjectW', return_value=1), patch.object(g.win, 'CloseHandle'),
+              patch('guard_usage.resident_mib', return_value=500) as current):
+            self.assertIsNone(self.advance(b, 50))
+            self.assertIn('18 GiB', b.poll())
+            self.history(b, count=1)
+            info = g.status(self.db)
+            self.assertEqual((info['pairFree'], info['pairWait']), (14, 0))
+            self.assertEqual(info['tasks'][1]['pairWith'], a.id)
+            self.assertIn('未确认', b.poll())
+            self.decide(b, a)
+            current.return_value = None
+            self.assertIn('18 GiB', b.poll())
+            current.return_value = 500
+            self.free = 13.99
+            self.assertIn('14 GiB', b.poll())
+            self.free = 14
+            self.assertIsNone(self.advance(b, 80))
+            self.assertEqual(self.advance(b, 85), 85)
+            self.assertIn('两个名额', self.ticket('C').poll())
+
+    def test_light_pair_does_not_lend_time_or_limits_to_heavy_or_unverified_work(self):
+        a = dict(id='a', kind='medium:go', project=['A'], profile='a', running=True, activity='test', source='命令范围')
+        b = dict(a, id='b', project=['B'], profile='b', running=False)
+        light = dict(peakMiB=1024, peakCpuPct=10, maxSeconds=60, samples=5)
+        state = dict(queue=[a, b], _growth={'a': 0}, _history=dict(a=light, b=light),
+                     samples=[[60, 0, 0, 18]], lightPairSince=20, pairSince=55)
+        self.assertEqual(g.pair_minimum(state, b), 14)
+        for change in (dict(project=['A']), dict(project=None), dict(kind='go'), dict(source='范围未知'),
+                       dict(activity='build'), dict(profile=None), dict(service=True)):
+            self.assertEqual(g.pair_minimum(state, dict(b, **change)), 18, change)
+        for change in (dict(peakMiB=1025), dict(peakCpuPct=10.1), dict(maxSeconds=61)):
+            state['_history']['a'] = dict(light, **change)
+            self.assertIn('25 秒', g.pair_blocker(state, b))
+
     def test_history_rechecks_growth_at_ask_and_admission_then_runs_if_it_fits_alone(self):
         a, b = self.ticket('A', 'build'), self.ticket('B')
         self.history(a, peak=10 * 1024)
