@@ -97,7 +97,7 @@ def prepare(args, env, folder):
     return True
 
 
-def supervise(child, first, folder, acquire):
+def supervise(child, first, folder, acquire, *, quiet=None):
     # 首次构建沿用启动名额。重新编译有新申请，保留进程树原来的 CPU 配额。
     ticket = first
     try:
@@ -107,18 +107,33 @@ def supervise(child, first, folder, acquire):
             except subprocess.TimeoutExpired:
                 pass
             request = folder / 'request'
-            if ticket.admitted and ((folder / 'idle').exists() or request.exists()):
+            idle = folder / 'idle'
+            if quiet and ticket.admitted:
+                # 短暂停顿还没归还名额，直接交回许可；归还后只能通过新申请恢复。
+                stable = quiet(idle.is_file() and not idle.is_symlink())
+                if request.exists():
+                    quiet(False)
+                    request.rename(folder / 'permit')
+                    continue
+                if not stable:
+                    continue
+            if ticket.admitted and (idle.exists() or request.exists()):
                 ticket.close()
-                print('[agent-guard] 本轮开发编译结束，已归还名额', file=sys.stderr, flush=True)
+                reason = '等待人工输入' if quiet else '本轮开发编译结束'
+                print(f'[agent-guard] {reason}，已归还名额', file=sys.stderr, flush=True)
             if not ticket.admitted and request.exists():
-                ticket = Ticket(first.kind, first.owner, first.path, project=first.project, activity='rebuild')
+                ticket = Ticket(first.kind, first.owner, first.path, project=first.project,
+                                activity='interactive' if quiet else 'rebuild')
                 ticket.source = first.source
                 acquire(ticket, child)
                 if child.poll() is not None:
                     break
                 ticket.track(child.pid, job=first.id)
                 request.rename(folder / 'permit')
-                print('[agent-guard] 已放行开发重编译', file=sys.stderr, flush=True)
+                if quiet:
+                    quiet(False)
+                message = '已重新放行交互任务' if quiet else '已放行开发重编译'
+                print(f'[agent-guard] {message}', file=sys.stderr, flush=True)
         return child.wait()
     finally:
         if ticket is not first and (not ticket.admitted or child.poll() is not None or (folder / 'request').exists()):

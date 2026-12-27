@@ -1009,6 +1009,70 @@ class Admission(unittest.TestCase):
         self.assertEqual(watch.load(point, point._replace(at=1, io=2**23)), 'busy')
         self.assertEqual(watch.load(point, point._replace(at=1, cpu=3_000_000)), 'active')
 
+    def test_human_wait_yields_only_after_signal_and_quiet_and_requeues_before_resume(self):
+        from subprocess import TimeoutExpired
+        from unittest.mock import Mock
+        folder = self.db.parent
+        script = folder / 'probe.mjs'
+        script.write_text('const turn = process.env.AGENT_GUARD_TURN')
+        args = ['node', str(script)]
+        first = self.ticket(None, 'build')
+        first.activity = cli.identify(args).activity
+        self.assertEqual(first.activity, 'interactive')
+        script.write_text('console.log("WAIT")')
+        self.assertNotEqual(cli.identify(args).activity, 'interactive')
+        self.assertTrue(first.poll())
+        self.assertEqual(self.advance(first, 15), 15)
+        child = Mock(pid=os.getpid())
+        child.poll.return_value = None
+        active, idle, request, permit = (folder / n for n in ('active', 'idle', 'request', 'permit'))
+        active.touch()
+        other = self.ticket('B')
+        self.assertTrue(other.poll())
+        turns = []
+
+        def acquire(ticket, proc):
+            self.assertEqual(ticket.activity, 'interactive')
+            self.assertNotEqual(ticket.id, first.id)
+            self.assertTrue(ticket.poll())
+            self.assertFalse(permit.exists())
+            other.close()
+            self.assertFalse(ticket.poll())
+            turns.append(ticket.id)
+
+        def wait(timeout):
+            if self.t < 36:
+                self.assertTrue(other.poll())  # 等待者持续采样，不能提前拿到名额。
+            if self.t == 15:
+                active.rename(idle)
+                idle.rename(request)  # 立即答复时不释放，更不重复入队。
+            elif self.t == 16:
+                permit.rename(active)
+                self.assertTrue(first.admitted)
+                active.rename(idle)
+            elif self.t == 35:
+                self.assertTrue(first.admitted)  # 20 秒时的负载尖峰让静默重新计时。
+            elif self.t == 37:
+                self.assertFalse(first.admitted)
+                self.assertFalse(other.poll())
+                idle.rename(request)
+            elif self.t == 38:
+                permit.rename(active)
+                self.assertEqual(len(turns), 1)
+                child.poll.return_value = 7
+                return 7
+            self.t += 1
+            raise TimeoutExpired('fixture', timeout)
+
+        def sample(job):
+            return cli.guard_watch.Sample(self.t, 0, 8 * 2**20 if self.t >= 21 else 0, 100, 2, frozenset({1}))
+
+        child.wait.side_effect = wait
+        with patch('guard_watch.sample', sample), redirect_stderr(io.StringIO()):
+            code = cli.guard_mygo.supervise(child, first, folder, acquire, quiet=cli.guard_watch.quiet_wait(1))
+        self.assertEqual(code, 7)
+        self.assertEqual(g.status(self.db)['tasks'], [])
+
     def test_dev_build_releases_and_requeues_every_round(self):
         from subprocess import TimeoutExpired
         from unittest.mock import Mock

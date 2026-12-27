@@ -82,6 +82,26 @@ def load(before, now):
     return 'active'
 
 
+def quiet_wait(job):
+    # 交回许可只是协议的一半；还要确认整棵作业树没有增员或持续工作。
+    previous = since = None
+
+    def stable(idle):
+        nonlocal previous, since
+        try:
+            point = sample(job) if idle else None
+        except (OSError, AttributeError):
+            point = None
+        if (not point or not previous or point.members != previous.members or point.created != previous.created
+                or load(previous, point) != 'quiet'):
+            since = None
+        elif since is None:
+            since = previous.at
+        previous = point
+        return since is not None and point.at - since >= WINDOW
+
+    return stable
+
 def supervise(child, ticket, job, ready_file, verify):
     previous = signal = quiet_since = None
     busy = False

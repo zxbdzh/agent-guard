@@ -249,6 +249,7 @@ def script_hint(tool, args, base):
         else:
             break
     args = args[offset:]
+    direct = len(args) == 1 and not args[0].startswith('-')
     if tool == 'node' and args[:1] == ['--watch']:
         args = args[1:]
     # 只接受明确的监听参数，不能靠附加 --watch 把多步脚本改成服务。
@@ -285,6 +286,10 @@ def script_hint(tool, args, base):
         wrapped = _powershell_wsl(content, base, stamp)
         if wrapped:
             return wrapped
+    # 协作式交互脚本仍按重任务启动。只有本次进程实际交回许可、持续空闲才能释放。
+    if (direct and tool in ('node', *PYTHONS)
+            and 'AGENT_GUARD_TURN' in content):
+        return Scope('heavy', 'interactive', '范围未知', digest([base.definition, stamp]))
     # 启动计时不是局部单测；只标出用途，动态派发的工作量仍按未知处理。
     if (tool == 'node' and re.search(r'\bspawnSync\s*\(', content)
             and len(re.findall(r'\b(?:Date|performance)\.now\(\)', content)) >= 2

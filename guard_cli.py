@@ -540,6 +540,7 @@ def run(argv, medium=False, service=False):
             ticket.source = '脚本用途待核实'
         ticket.review = scope.Review(evidence, verify)
 
+    interactive = evidence.activity == 'interactive'
     def reacquire(next_ticket, proc):
         # 监听期间允许正常提交，排队期间仍要确认目录、版本和入口没有被换掉。
         before, version = workspace()
@@ -552,7 +553,9 @@ def run(argv, medium=False, service=False):
                 or version != latest or project_keys(argv, evidence) != project
                 or not os.path.samestat(current, executable) or current.st_mtime_ns != executable.st_mtime_ns
                 or current.st_size != executable.st_size or identity(parent[0]) != parent):
-            raise ValueError('重编译排队期间项目、入口或发起进程变化，请重新启动开发服务')
+            raise ValueError('重新排队期间项目、入口或发起进程变化，请重新启动任务')
+        if interactive and not verify():
+            raise ValueError('等待期间脚本或项目已变化，未恢复执行')
 
     child = job = session = ready_file = wsl = None
     try:
@@ -576,6 +579,10 @@ def run(argv, medium=False, service=False):
                 print('[agent-guard] 无法核实开发编译入口，保留名额至进程结束', file=sys.stderr)
                 session.cleanup()
                 session = None
+        elif interactive:
+            session = tempfile.TemporaryDirectory(prefix='agent-guard-', ignore_cleanup_errors=True)
+            (Path(session.name) / 'active').touch(exist_ok=False)
+            env['AGENT_GUARD_TURN'] = session.name
         elif evidence.readiness == 'file':
             session = tempfile.TemporaryDirectory(prefix='agent-guard-', ignore_cleanup_errors=True)
             ready_file = Path(session.name) / 'ready'
@@ -587,7 +594,8 @@ def run(argv, medium=False, service=False):
         if evidence.readiness:
             return guard_watch.supervise(child, ticket, job, ready_file, verify)
         if session:
-            return guard_mygo.supervise(child, ticket, Path(session.name), reacquire)
+            quiet = guard_watch.quiet_wait(job) if interactive else None
+            return guard_mygo.supervise(child, ticket, Path(session.name), reacquire, quiet=quiet)
         if group == 'service':
             # 开发服务不能终身占有重任务名额；错开启动高峰，CPU 限制仍随进程树生效。
             try:
