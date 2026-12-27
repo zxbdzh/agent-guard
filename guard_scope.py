@@ -23,6 +23,7 @@ class Scope(NamedTuple):
     definition: str
     hint: tuple = ()
     readiness: str = ''
+    wrapped: tuple = ()
 
 
 def _unique(pairs):
@@ -284,6 +285,11 @@ def script_hint(tool, args, base):
         wrapped = _powershell_wsl(content, base, stamp)
         if wrapped:
             return wrapped
+    # 启动计时不是局部单测；只标出用途，动态派发的工作量仍按未知处理。
+    if (tool == 'node' and re.search(r'\bspawnSync\s*\(', content)
+            and len(re.findall(r'\b(?:Date|performance)\.now\(\)', content)) >= 2
+            and not any(re.search(p, content, re.I) for _, p in SIGNALS.values())):
+        return Scope('heavy', 'benchmark', '范围未知', digest([base.definition, stamp]))
     call = _script_signal(tool, content, forwarded, legacy)
     if call:
         purpose = INFER_SIGNALS[call] if call in INFER_SIGNALS else SIGNALS[call][0]
@@ -300,6 +306,36 @@ def script_hint(tool, args, base):
             readiness = 'tcp' if tcp and 'AGENT_GUARD_READY_FILE' not in content else 'file'
         return Scope('heavy', purpose, '脚本用途待核实', digest([base.definition, stamp]), (tool, *call), readiness)
     return base
+
+
+def shell_scope(args, base):
+    # 只给无参数、单条字面测试命令核定范围。多步脚本只标用途，即使其中有测试也不降级。
+    if (len(args) != 1 or args[0].startswith('-') or not args[0].endswith('.sh')
+            or '/' not in args[0] or '\\' in args[0]):
+        return base
+    try:
+        content, stamp = _read_script(args[0])
+    except (ValueError, OSError, RuntimeError):
+        return base
+    definition = digest([base.definition, stamp])
+    body = re.sub(r'(?m)^[ \t]*#[^\n]*', '', content).strip(' \t\r\n')
+    if (not any(os.getenv(k) for k in ('BASH_ENV', 'ENV', 'GOFLAGS', 'NODE_OPTIONS', 'PYTEST_ADDOPTS'))
+            and re.fullmatch(r'[a-zA-Z0-9_./ \t-]{1,512}', body) and '..' not in body):
+        words = body.removeprefix('exec ').split()
+        command = ' '.join(words)
+        if words and not words[-1].startswith('-') and re.fullmatch(r'(?:go (?:test|vet) \.(?:/[\w.-]+)*|python3? -m unittest (?:\w+\.)*test_\w+(?:\.\w+)*|'
+                        r'(?:python3? -m )?pytest (?:\./)?[\w.-]+(?:/[\w.-]+)*\.py|'
+                        r'node --test (?:\./)?[\w.-]+(?:/[\w.-]+)*\.[cm]?js)', command):
+            purpose = 'check' if words[1] == 'vet' else 'test'
+            return Scope('medium', purpose, '单步局部测试', definition, wrapped=tuple(words))
+    purpose = 'command'
+    if re.search(r'\b(?:assemble\w*|bundle\w*|package\w*|publish\w*)\b', body, re.I):
+        purpose = 'package'
+    elif re.search(r'\b(?:build|compile\w*)\b', body):
+        purpose = 'build'
+    elif re.search(r'\b(?:go test|pytest|unittest|node --test)\b', body):
+        purpose = 'test'
+    return Scope('heavy', purpose, '范围未知', definition)
 
 
 def _mounted_script(name, directory):
@@ -467,6 +503,8 @@ def inspect(argv, category, activity):
     if category == 'medium' and tool in ('go', 'cargo') and activity == 'command':
         source = '指定包检查'
     base = Scope(category, activity, source, digest(argv))
+    if tool in ('bash', 'sh') and category == 'heavy':
+        return shell_scope(args, base)
     if tool == 'wsl':
         return wsl_scope(args, base, Path.cwd())
     if category == 'heavy' and tool not in MANAGERS and (tool == 'cmd' or Path(argv[0]).suffix.lower() in ('.cmd', '.bat')):

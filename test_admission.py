@@ -1756,6 +1756,31 @@ class InterpreterEvidence(unittest.TestCase):
         self.assertEqual(initial.hint, updated.hint)
         self.assertNotEqual(initial.definition, updated.definition)
 
+    def test_script_load_uses_verified_operation_not_file_name(self):
+        script = self.root / 'check.sh'
+        args = ['bash', script.as_posix()]
+        with patch.dict(os.environ, dict(BASH_ENV='', ENV='', GOFLAGS='', NODE_OPTIONS='', PYTEST_ADDOPTS='')):
+            script.write_text('#!/bin/bash\nexec go test ./pkg\n')
+            entry = cli.identify(args)
+            self.assertEqual((entry.category, entry.activity, entry.wrapped), ('medium', 'test', ('go', 'test', './pkg')))
+            self.assertTrue(g.known_scope(dict(source=entry.source)))
+            self.assertEqual(cli.project_keys(args, entry), cli.project_keys(['go', 'test', './pkg']))
+            self.assertEqual(cli.identify(args + ['other']).category, 'heavy')
+            with patch.dict(os.environ, BASH_ENV='init'):
+                self.assertEqual(cli.identify(args).category, 'heavy')
+            for body in ('go test ./...', 'go test ../outside', 'cd other\ngo test .', 'go test .; make',
+                         'node --test --config.js', 'go test $pkg', 'go test .\n./gradlew :app:assembleDebug'):
+                script.write_text(body)
+                changed = cli.identify(args, medium=True)
+                self.assertEqual(changed.category, 'heavy', body)
+                self.assertNotEqual(changed.definition, entry.definition)
+                self.assertFalse(changed.wrapped)
+            self.assertEqual(changed.activity, 'package')
+        bench = self.root / 'probe.cjs'
+        bench.write_text('const start=Date.now();spawnSync(process.execPath,args);report(Date.now()-start)')
+        entry = cli.identify(['node', str(bench)])
+        self.assertEqual((entry.activity, entry.category, entry.readiness), ('benchmark', 'heavy', ''))
+
     def test_node_test_driver_uses_fixed_evidence_only(self):
         script = self.root / 'wrapper.mjs'
         script.write_text("import assert from 'node:assert'; execFileSync(process.execPath, ['private.test.mjs'])")

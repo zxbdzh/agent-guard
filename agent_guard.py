@@ -357,7 +357,7 @@ def known_scope(item):
     if item.get('kind') == 'wsl':
         return False
     # 老申请没有范围证据；既不授予第二名额，也不把它算作可让行的已知重任务。
-    return item.get('source') in ('命令范围', '指定包检查', '单项目类型检查', '完整构建或打包',
+    return item.get('source') in ('命令范围', '指定包检查', '单项目类型检查', '完整构建或打包', '单步局部测试',
                                    '模型建议，已核实单项目检查', '模型建议，已核实构建入口')
 
 def conflict(active, item):

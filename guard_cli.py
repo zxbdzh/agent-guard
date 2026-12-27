@@ -422,6 +422,9 @@ def project_dir(argv):
 
 
 def project_keys(argv, evidence=None):
+    if evidence and evidence.wrapped:
+        # 单步脚本已逐字核对且没有切换目录，按真实测试目标检查项目边界，而不是按临时目录。
+        argv = evidence.wrapped
     if Path(argv[0]).stem.lower() == 'wsl' or (evidence and evidence.hint[:1] == ('wsl',)):
         # 只用发起仓库维护同项目排队顺序。Linux 路径不能证明执行范围或获得并行资格。
         argv = argv[:1]
