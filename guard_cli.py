@@ -421,6 +421,53 @@ def project_dir(argv):
     return target.parent if target else Path.cwd()
 
 
+def local_test_target(argv, evidence):
+    # 从通用目录直接运行 pytest 时，只接受唯一一个现存测试文件；选项、转发和链接都不归属。
+    if not evidence or evidence.category != 'medium' or evidence.activity != 'test':
+        return None
+    tool = Path(argv[0]).stem.lower()
+    if tool == 'pytest':
+        args = argv[1:]
+    elif tool in ('python', 'python3', 'py') and argv[1:3] == ['-m', 'pytest']:
+        args = argv[3:]
+    else:
+        return None
+    if len(args) != 1:
+        return None
+    path = Path(args[0])
+    if not path.is_absolute() or '..' in path.parts or path.suffix.lower() != '.py':
+        return None
+    try:
+        scope.local_file(args[0])
+        # 不能让启动目录的配置或环境变量把单文件命令扩成另一批测试。
+        if os.getenv('PYTEST_ADDOPTS') or os.getenv('PYTEST_PLUGINS'):
+            return None
+        if any((parent / name).exists() for parent in (Path.cwd(), *Path.cwd().parents)
+               for name in ('.git', 'pytest.ini', '.pytest.ini', 'pytest.toml', '.pytest.toml',
+                            'pyproject.toml', 'tox.ini', 'setup.cfg', 'conftest.py')):
+            return None
+        if any((p / '.git').exists() for p in path.parents):
+            return path
+    except (OSError, ValueError):
+        return None
+
+
+def repository_keys(directory):
+    # 键只由仓库自身决定；从通用目录运行与在仓库内运行必须得到同一组值。
+    git = [resolve('git'), '--no-optional-locks', '-C', str(directory)]
+    root = subprocess.check_output([*git, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                                   timeout=6, stderr=subprocess.DEVNULL).decode().strip()
+    origin = subprocess.run([*git, 'config', '--get', 'remote.origin.url'], timeout=6, capture_output=True)
+    if origin.returncode not in (0, 1):
+        return None
+    keys = [os.path.normcase(str(Path(root).resolve(strict=True)))]
+    if origin.stdout.strip():
+        remote = origin.stdout.decode().strip().lower().replace('\\', '/').rstrip('/').removesuffix('.git')
+        remote = re.sub(r'^(?:\w+://)?(?:[^/@]+@)?', '', remote).replace(':', '/')
+        keys.append(remote)
+    return [hashlib.sha256(key.encode()).hexdigest() for key in keys]
+
+
 def project_keys(argv, evidence=None):
     if evidence and evidence.wrapped:
         # 单步脚本已逐字核对且没有切换目录，按真实测试目标检查项目边界，而不是按临时目录。
@@ -437,15 +484,18 @@ def project_keys(argv, evidence=None):
         if (os.path.dirname(argv[0]) and Path(argv[0]).suffix.lower() != '.exe'
                 and not Path(argv[0]).resolve().is_relative_to(cwd.resolve())):
             return None
+        target = local_test_target(argv, evidence)
+        if target:
+            try:
+                return repository_keys(target.parent)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return None
         return scope.standalone_keys(evidence) if evidence else None
     if any(x in ('-C','-f','-S','--cwd','--dir','--project-dir','--manifest-path','--prefix','--chdir')
            or (x == '-p' and (Path(argv[0]).stem.lower() in ('gradle','gradlew','pnpm') or gradle_main(argv)))
            or x.startswith(('-C','--cwd=', '--dir=', '--project-dir=', '--prefix=', '--manifest-path=', '--chdir='))
            for x in argv[1:]):
         return None
-    git = [resolve('git'), '--no-optional-locks', '-C', str(cwd)]
-    root = subprocess.check_output([*git, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                                   timeout=6, stderr=subprocess.DEVNULL).decode().strip()
     # 明显跨出当前仓库的脚本或目标不能算作当前项目。
     top = top.resolve()
     if os.path.dirname(argv[0]) and not Path(argv[0]).resolve().is_relative_to(top):
@@ -460,15 +510,7 @@ def project_keys(argv, evidence=None):
         if path.is_absolute() or '..' in path.parts or '/' in value or '\\' in value:
             if not path.resolve().is_relative_to(top):
                 return None
-    origin = subprocess.run([*git, 'config', '--get', 'remote.origin.url'], timeout=6, capture_output=True)
-    if origin.returncode not in (0, 1):
-        return None
-    keys = [os.path.normcase(str(Path(root).resolve(strict=True)))]
-    if origin.stdout.strip():
-        remote = origin.stdout.decode().strip().lower().replace('\\', '/').rstrip('/').removesuffix('.git')
-        remote = re.sub(r'^(?:\w+://)?(?:[^/@]+@)?', '', remote).replace(':', '/')
-        keys.append(remote)
-    return [hashlib.sha256(key.encode()).hexdigest() for key in keys]
+    return repository_keys(cwd)
 
 
 def workspace(here=None):
@@ -488,8 +530,8 @@ def workspace(here=None):
     return here.stat(), git
 
 
-def target_state(argv):
-    target = dotnet_target(argv)
+def target_state(argv, evidence=None):
+    target = dotnet_target(argv) or local_test_target(argv, evidence)
     if target is not None:
         stat = target.stat()
         directory, head = workspace(target.parent)
@@ -519,7 +561,7 @@ def run(argv, medium=False, service=False):
     # 只接受下单时的程序，排队期间被替换后需重新核对再发起。
     executable = Path(args[0]).stat()
     directory, head = workspace()
-    target = target_state(argv)
+    target = target_state(argv, evidence)
     project = project_keys(argv, evidence)
     ticket = Ticket('medium:' + kind if medium else kind, project=project, activity=evidence.activity,
                     service=group == 'service', requester=requester(parent=True) if project and evidence.activity != 'dev-build' else None)
@@ -531,7 +573,7 @@ def run(argv, medium=False, service=False):
                                        executable.st_mtime_ns, str(target), head.hex() if head else None])
     def verify():
         return (identify(argv, requested_medium, service) == evidence and project_keys(argv, evidence) == project
-                and os.path.samestat(directory, Path.cwd().stat()) and target_state(argv) == target
+                and os.path.samestat(directory, Path.cwd().stat()) and target_state(argv, evidence) == target
                 and workspace()[1] == head)
 
     if evidence.hint:
@@ -564,7 +606,7 @@ def run(argv, medium=False, service=False):
         wait_for_turn(ticket, parent)
         current = Path(args[0]).stat()
         latest, current_head = workspace()
-        if (not os.path.samestat(directory, latest) or head != current_head or target_state(argv) != target
+        if (not os.path.samestat(directory, latest) or head != current_head or target_state(argv, evidence) != target
                 or identify(argv, requested_medium, service) != evidence or project_keys(argv, evidence) != project):
             raise ValueError('排队期间工作目录、分支、HEAD 或任务定义已变化，核实后重新申请')
         if (not os.path.samestat(executable, current) or current.st_mtime_ns != executable.st_mtime_ns

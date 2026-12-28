@@ -100,6 +100,8 @@ For example, `agent-guard classify --medium -- npx tsc --noEmit` returns `medium
 
 For commands like `npm run check`, the CLI inspects `package.json` and the target configuration. Only a single type check scoped to one project qualifies as medium. Extra lifecycle scripts, project references and chained commands prevent the downgrade. Outside Git, a standalone project manifest is also required. Different directory names are not proof of isolation.
 
+Outside a repository, `pytest` or `python -m pytest` with one absolute local `.py` file and no extra arguments can use the target Git repository for conflict checks. Links, multiple targets and ambiguous launch settings do not qualify.
+
 ## Rules
 
 | Situation | Condition |
@@ -197,6 +199,8 @@ History separates working directories, commands, recognized script versions and 
 - `historyFirst` marks a low-load job running alone ahead of heavy jobs. A fresh estimate is used for each decision. A failed, expired, short or incomplete observation cannot earn priority.
 
 No model service is included and no data is sent by default. With a local adapter configured, Python, Node, PowerShell and WSL commands with supported operation hints can be reviewed on entry even without a verified project. Reviews that can affect eligibility still require a queue conflict. Each request gets at most one review with a five-second timeout. Serial execution does not wait. Only fixed tool and operation names and the target count are sent. Paths, script text and project names stay local. Only a locally verified single-project check can become medium. An unverified wrapper stays heavy even if the suggested purpose is testing. Only local readiness and load checks can release a listener’s slot. The model cannot approve parallel execution.
+
+For a simple Python wrapper that assigns a constant command list or tuple and passes it to `subprocess`, the guard extracts only a supported tool and operation. It skips model review if the only clue is a generic subprocess call.
 
 When the first task is waiting for memory and no task is running, a custom type check can also trigger a review if it is first in line for a solo run. Only known tool and option names are sent. Script names, configuration names and paths stay local. The scheduler rechecks the queue head, load and local evidence on reply. A verified task can start without waiting for the reply.
 

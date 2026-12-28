@@ -94,7 +94,6 @@ INFER_SIGNALS = {
     ('dotnet', 'test'): 'test', ('pytest', 'run'): 'test', ('vitest', 'run'): 'test', ('jest', 'run'): 'test',
     **dict.fromkeys(CHECKS, 'check'),
     ('node', 'test'): 'test',
-    ('subprocess', 'run'): 'command',
 }
 PYTHONS = ('python', 'python3', 'py')
 POWERSHELL = ('pwsh', 'powershell')
@@ -138,7 +137,7 @@ def intent(tool, call):
             return 'infer'
 
 
-def _read_script(name):
+def local_file(name):
     path = Path(name)
     parts = path.parts[bool(path.anchor):]
     if (len(name) > 4096 or name.startswith(('//', '\\\\')) or (path.anchor and not path.is_absolute())
@@ -157,8 +156,15 @@ def _read_script(name):
         if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError('脚本父目录不明确')
     info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 131072
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
             or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError('不是独立的普通文件')
+    return path, info
+
+
+def _read_script(name):
+    path, info = local_file(name)
+    if info.st_size > 131072:
         raise ValueError('脚本不是定长普通文件')
     with path.open('rb') as stream:
         if not os.path.samestat(info, os.fstat(stream.fileno())):
@@ -189,6 +195,32 @@ def _literal_signal(target):
         return _invocation_signal(word[1].lower(), option[1] if option else '')
 
 
+def _array_signal(content):
+    # 只解析简单的 Python 包装器。单次赋值必须在调用之前，不能有其他代码改写命令。
+    if len(content) > 4096:
+        return None
+    import ast
+    try:
+        body = ast.parse(content).body
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    if any(not isinstance(stmt, (ast.Import, ast.ImportFrom)) for stmt in body[:-2]):
+        return None
+    match body[-2:]:
+        case [ast.Assign(targets=[ast.Name(id=name)], value=ast.List(elts=parts) | ast.Tuple(elts=parts)),
+              ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id='subprocess'), attr=method),
+                                      args=[ast.Name(id=arg)], keywords=[]))]:
+            if name != arg or method not in ('run', 'call', 'Popen', 'check_call', 'check_output'):
+                return None
+        case _:
+            return None
+    if not 1 <= len(parts) <= 32 or not all(isinstance(p, ast.Constant) and isinstance(p.value, str)
+                                            and len(p.value) <= 256 for p in parts):
+        return None
+    entry = parts[0].value.lower().removesuffix('.exe').removesuffix('.cmd')
+    return _invocation_signal(entry, parts[1].value if len(parts) > 1 else '')
+
+
 def _script_signal(tool, content, forwarded, legacy):
     # 只取有操作的固定词法线索，不执行或完整解析解释器语言。
     content = re.sub(r'(?m)^[ \t]*(?:#|//).*', '', content)
@@ -205,7 +237,7 @@ def _script_signal(tool, content, forwarded, legacy):
         return 'pytest', 'run'
     family = 'powershell' if tool in POWERSHELL else 'python' if tool in PYTHONS else 'node'
     launcher, argv_marker = LAUNCHERS[family]
-    fallback = None
+    launched = False
     for launch in launcher.finditer(content):
         target = content[launch.end():launch.end() + 512].lstrip()
         if target.startswith(('[', '(')):
@@ -226,11 +258,13 @@ def _script_signal(tool, content, forwarded, legacy):
                 call = _invocation_signal(entry, forwarded[offset + 1] if len(forwarded) > offset + 1 else '')
                 if call:
                     return call
-        fallback = ('subprocess', 'run')
-    if (tool == 'node' and fallback and re.search(r'\b(?:node:assert|assert\.\w+\()', content)
+        launched = True
+    if (tool == 'node' and launched and re.search(r'\b(?:node:assert|assert\.\w+\()', content)
             and re.search(r'\.test\.[cm]?js\b|[\'"]--test[\'"]', content)):
         return 'node', 'test'
-    return fallback
+    # 无法核实工具和操作时不再只凭 subprocess.run 请求模型猜用途。
+    if launched and tool in PYTHONS:
+        return _array_signal(content)
 
 
 def script_hint(tool, args, base):
@@ -310,7 +344,8 @@ def script_hint(tool, args, base):
                             content, re.I)
             readiness = 'tcp' if tcp and 'AGENT_GUARD_READY_FILE' not in content else 'file'
         return Scope('heavy', purpose, '脚本用途待核实', digest([base.definition, stamp]), (tool, *call), readiness)
-    return base
+    # 不提交模型不等于不核对入口；动态脚本在排队期间也可能被替换。
+    return base._replace(definition=digest([base.definition, stamp]))
 
 
 def shell_scope(args, base):

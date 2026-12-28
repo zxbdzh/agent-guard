@@ -540,7 +540,7 @@ class Admission(unittest.TestCase):
         self.assertIn('无可安全发送', second['aiReason'])
 
     def test_suggested_service_cannot_release_a_build_slot(self):
-        evidence = cli.scope.Scope('heavy', 'command', '脚本用途待核实', 'v1', ('python', 'subprocess', 'run'))
+        evidence = cli.scope.Scope('heavy', 'command', '脚本用途待核实', 'v1', ('python', 'go', 'test'))
         item = self.ticket('A', 'build')
         item.source, item.activity = evidence.source, evidence.activity
         item.review = cli.scope.Review(evidence, lambda: True, lambda *_: {'candidate': 'dev'})
@@ -805,6 +805,59 @@ class Admission(unittest.TestCase):
             self.assertNotEqual(keys[0], other[0])
             self.assertTrue(set(keys).intersection(other))
             self.assertIsNone(cli.project_keys(['node', '--test', '../src/smoke.test.js']))
+
+    def test_single_test_file_from_generic_directory_uses_the_target_repo(self):
+        import subprocess
+        from types import SimpleNamespace
+        root = self.db.parent
+        session = root / 'session'
+        session.mkdir()
+        def git(*args):
+            subprocess.run([cli.resolve('git'), '-c', 'core.hooksPath=' + str(root / 'no-hooks'), *args],
+                           cwd=root, check=True, timeout=10)
+        repos = {}
+        for name in ('alpha', 'beta'):
+            repo = root / name
+            git('init', '-q', str(repo))
+            git('-C', str(repo), 'remote', 'add', 'origin', f'https://example.invalid/team/{name}.git')
+            (repo / 'tests').mkdir()
+            target = repo / 'tests' / 'test_one.py'
+            target.write_text('def test_one():\n    assert True\n', encoding='utf-8')
+            repos[name] = target
+        command = ['pytest', str(repos['alpha'])]
+        with chdir(session):
+            keys = cli.project_keys(command, cli.identify(command))
+            self.assertTrue(keys)
+            module = ['python', '-m', 'pytest', str(repos['alpha'])]
+            self.assertEqual(cli.project_keys(module, cli.identify(module)), keys)
+            beta = ['pytest', str(repos['beta'])]
+            self.assertTrue(set(keys).isdisjoint(cli.project_keys(beta, cli.identify(beta))))
+            original = cli.target_state(command, cli.identify(command))
+            repos['alpha'].write_text('def test_changed(): pass', encoding='utf-8')
+            self.assertNotEqual(cli.target_state(command, cli.identify(command)), original)
+            with patch.dict(os.environ, PYTEST_ADDOPTS='--collect-only'):
+                self.assertIsNone(cli.project_keys(command, cli.identify(command)))
+            with chdir(root / 'alpha'):
+                self.assertEqual(cli.project_keys(['go', 'test', '.']), keys)
+            for extra in ([*command, '-q'], ['pytest', str(repos['alpha']), str(repos['beta'])],
+                          ['pytest', str(root / 'alpha' / 'tests' / '..' / 'tests' / 'test_one.py')],
+                          ['pytest', str(session / 'test_missing.py')]):
+                self.assertIsNone(cli.project_keys(extra, cli.identify(extra, True)), extra)
+            loose = session / 'test_loose.py'
+            loose.write_text('def test_loose():\n    assert True\n', encoding='utf-8')
+            self.assertIsNone(cli.project_keys(['pytest', str(loose)], cli.identify(['pytest', str(loose)])))
+        outer = root / 'outer'
+        git('init', '-q', str(outer))
+        with chdir(outer):
+            self.assertIsNone(cli.project_keys(command, cli.identify(command)))
+        real_lstat = Path.lstat
+        def lstat(path):
+            info = real_lstat(path)
+            if path == repos['alpha']:
+                return SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink, st_file_attributes=0x400)
+            return info
+        with chdir(session), patch.object(Path, 'lstat', lstat):
+            self.assertIsNone(cli.project_keys(command, cli.identify(command)))
 
     def test_unknown_temp_project_and_changed_script(self):
         with chdir(self.db.parent):
@@ -1904,8 +1957,6 @@ class InterpreterEvidence(unittest.TestCase):
             (['pwsh', '-NoProfile', '-Command', '&', 'go.exe', 'vet', './fixture'], ('pwsh', 'go', 'vet'), 'check'),
             (['powershell', '-ExecutionPolicy', 'Bypass', '-File', str(script), 'fixture'],
              ('powershell', 'cargo', 'check'), 'check'),
-            (['python', '-c', 'import subprocess; subprocess.run(resolve_command())'],
-             ('python', 'subprocess', 'run'), 'command'),
         )
         for argv, hint, activity in cases:
             with self.subTest(hint=hint):
@@ -1918,6 +1969,46 @@ class InterpreterEvidence(unittest.TestCase):
             self.assertIsNone(cli.scope.intent('unknown', call))
             for tool in cli.scope.SCRIPTS:
                 self.assertEqual(cli.scope.intent(tool, call), 'infer')
+        # 只能看到泛化调用时没有可发送的线索，保留范围未知且不发起识别。
+        opaque = cli.identify(['python', '-c', 'import subprocess; subprocess.run(resolve_command())'], True)
+        self.assertEqual((opaque.category, opaque.activity, opaque.source, opaque.hint),
+                         ('heavy', 'command', '范围未知', ()))
+        self.assertNotIn(('subprocess', 'run'), cli.scope.INFER_SIGNALS)
+        self.assertIsNone(cli.scope.intent('python', ('subprocess', 'run')))
+
+    def test_constant_command_arrays_only_offer_fixed_signals(self):
+        script = self.root / 'arrays.py'
+        cases = (
+            ("import subprocess\ncommand = ['go', 'test', './fixture']\nsubprocess.run(command)\n",
+             ('python', 'go', 'test'), 'test'),
+            ("import subprocess\nargs = ('cargo', 'check')\nsubprocess.call(args)\n",
+             ('python', 'cargo', 'check'), 'check'),
+        )
+        for body, hint, purpose in cases:
+            script.write_text(body)
+            evidence = cli.identify(['python', str(script)])
+            self.assertEqual((evidence.category, evidence.activity, evidence.source, evidence.hint),
+                             ('heavy', purpose, '脚本用途待核实', hint))
+            self.assertNotIn('fixture', str(evidence.hint))
+            self.assertNotIn('command', str(evidence.hint))
+            self.assertIsNone(cli.scope.standalone_keys(evidence))
+        inline = cli.identify(['python', '-c', "import subprocess; command = ['go', 'vet']; subprocess.run(command)"])
+        self.assertEqual((inline.activity, inline.hint), ('check', ('python', 'go', 'vet')))
+        # 重赋值、动态元素、拼接、额外参数、其他引用和无法静态确认的调用都不猜。
+        for body in (
+                "import subprocess\ncommand = ['go', 'test']\ncommand = ['cargo', 'check']\nsubprocess.run(command)\n",
+                "import subprocess\nsubprocess.run(command)\ncommand = ['go', 'test']\n",
+                "import subprocess\ncommand = ['go', get_action()]\nsubprocess.run(command)\n",
+                "import subprocess\ncommand = ['go', 'test', 'x' * 300]\nsubprocess.run(command)\n",
+                "import subprocess\ncommand = ['go', 'test']\nprint(command)\nsubprocess.run(command)\n",
+                "import subprocess\ncommand = ['go', 'test']\nsubprocess.run(command, shell=True)\n",
+                "import subprocess\nsubprocess.run(resolve_command())\n"):
+            script.write_text(body)
+            evidence = cli.identify(['python', str(script)], True)
+            self.assertEqual((evidence.category, evidence.activity, evidence.source, evidence.hint),
+                             ('heavy', 'command', '范围未知', ()), body)
+        script.write_text('import subprocess; subprocess.run(other_command())')
+        self.assertNotEqual(cli.identify(['python', str(script)], True).definition, evidence.definition)
 
     def test_model_summary_omits_wrapper_content_and_arguments(self):
         evidence = cli.identify(['python', '-c', 'import subprocess; subprocess.run(["go", "test", "opaque-value"])'])
