@@ -270,7 +270,7 @@ class Admission(unittest.TestCase):
         self.assertIsNone(self.advance(b, 50))
         self.decide(b, a)
         self.assertFalse(b.poll())
-        self.assertIn('两个名额', c.poll())
+        self.assertIn('历史低负载', c.poll())
         with patch('guard_panel.avd_status'), patch('guard_panel.job_usage', return_value={'processes': 1}):
             rows = g.status(self.db, panel=True)['tasks']
         self.assertEqual([r['state'] for r in rows], ['running','running','queued'])
@@ -1316,7 +1316,7 @@ class Admission(unittest.TestCase):
         self.assertIsNone(self.advance(b, 50))
         self.decide(b, a)
         self.assertFalse(b.poll())
-        self.assertIn('两个名额', c.poll())
+        self.assertIn('历史低负载', c.poll())
         a.close()
         self.assertIsNone(self.advance(c, 85))
         g.pair_request('ask', c.id, b.id, self.sender, self.db)
@@ -1557,14 +1557,14 @@ class Admission(unittest.TestCase):
             self.free = 14
             self.assertIsNone(self.advance(b, 80))
             self.assertEqual(self.advance(b, 85), 85)
-            self.assertIn('两个名额', self.ticket('C').poll())
+            self.assertIn('历史低负载', self.ticket('C').poll())
 
     def test_light_pair_does_not_lend_time_or_limits_to_heavy_or_unverified_work(self):
         a = dict(id='a', kind='medium:go', project=['A'], profile='a', running=True, activity='test', source='命令范围')
         b = dict(a, id='b', project=['B'], profile='b', running=False)
         light = dict(peakMiB=1024, peakCpuPct=10, maxSeconds=60, samples=5)
         state = dict(queue=[a, b], _growth={'a': 0}, _history=dict(a=light, b=light),
-                     samples=[[60, 0, 0, 18]], lightPairSince=20, pairSince=55)
+                     samples=[[60, 0, 0, 18]], lightPairSince=20, pairSince=55, cpu=45, disk=60)
         self.assertEqual(g.pair_minimum(state, b), 14)
         for change in (dict(project=['A']), dict(project=None), dict(kind='go'), dict(source='范围未知'),
                        dict(activity='build'), dict(profile=None), dict(service=True)):
@@ -1572,6 +1572,192 @@ class Admission(unittest.TestCase):
         for change in (dict(peakMiB=1025), dict(peakCpuPct=10.1), dict(maxSeconds=61)):
             state['_history']['a'] = dict(light, **change)
             self.assertIn('25 秒', g.pair_blocker(state, b))
+
+    def test_add_one_at_a_time_recheck_group_and_keep_panel_private(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.free = 20
+        a, b, c, d, e = [self.ticket(name) for name in 'ABCDE']
+        for task in (a, b, c, d, e):
+            task.activity = 'test'
+            self.history(task)
+        with (patch.object(g.win, 'OpenJobObjectW', return_value=1), patch.object(g.win, 'CloseHandle'),
+              patch('guard_usage.resident_mib', return_value=500), patch('guard_panel.avd_status'),
+              patch('guard_panel.job_usage', return_value={}), patch('guard_argus.latest', return_value=None)):
+            self.assertTrue(a.poll())
+            self.assertEqual(self.advance(a, 15), 15)
+            self.assertIsNone(self.advance(b, 50))
+            self.decide(b, a)
+            self.assertFalse(b.poll())
+            for item, refs, until in ((c, [a.id, b.id], 70), (d, [a.id, b.id, c.id], 90)):
+                self.assertIsNone(self.advance(item, until - 5))
+                self.assertNotIn('groupWith', g.status(self.db)['tasks'][-1])
+                self.assertIsNone(self.advance(item, until))
+                row = g.status(self.db)['tasks'][-1]
+                self.assertEqual(row['groupWith'], refs)
+                self.assertNotIn('pairWith', row)
+                panel = g.status(self.db, panel=True)
+                self.assertEqual(panel['maxTasks'], 4)
+                self.assertFalse(any({'ref', 'pairWith', 'groupWith', 'peer'} & q.keys() for q in panel['tasks']))
+                for invalid in (refs[:-1], refs[::-1], [refs[0]] * len(refs)):
+                    with self.assertRaises(ValueError):
+                        g.pair_request('ask', item.id, invalid, self.sender, self.db)
+                g.pair_request('ask', item.id, refs, self.sender, self.db)
+                self.assertIn('原对话', item.poll())
+                g.pair_request('allow', item.id, refs, self.sender, self.db)
+                if item is c:
+                    self.assertFalse(item.poll())
+            self.free = 19.99
+            self.assertIn('20 GiB', d.poll())
+            self.free = 20
+            self.assertIsNone(self.advance(d, 105))
+            self.t = 110
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                admitted, waiting = list(workers.map(lambda task: task.poll(), (d, e)))
+            self.assertFalse(admitted)
+            self.assertTrue(waiting)
+            self.free = 7
+            self.assertTrue(e.poll())
+            self.assertEqual([q['state'] for q in g.status(self.db)['tasks']], ['running'] * 4 + ['queued'])
+
+    def test_group_consent_does_not_survive_one_member_leaving(self):
+        a, b, c = [self.ticket(name) for name in 'ABC']
+        for task in (a, b, c):
+            task.activity = 'check'
+            self.history(task)
+        with (patch.object(g.win, 'OpenJobObjectW', return_value=1), patch.object(g.win, 'CloseHandle'),
+              patch('guard_usage.resident_mib', return_value=500)):
+            self.assertTrue(a.poll())
+            self.assertEqual(self.advance(a, 15), 15)
+            self.advance(b, 50)
+            self.decide(b, a)
+            self.assertFalse(b.poll())
+            self.assertIsNone(self.advance(c, 70))
+            for action in ('ask', 'allow'):
+                g.pair_request(action, c.id, [a.id, b.id], self.sender, self.db)
+            b.close()
+            self.assertIsNone(self.advance(c, 90))
+            self.assertEqual(g.status(self.db)['tasks'][1]['pairWith'], a.id)
+            self.decide(c, a)
+            self.assertFalse(c.poll())
+
+    def test_conflicting_medium_yields_only_once_on_actual_start(self):
+        a = self.start('medium:go')
+        blocked, b, c = [self.ticket(name) for name in 'ABC']
+        self.assertTrue(blocked.poll())
+        self.assertIsNone(self.advance(b, 50))
+        self.decide(b, a)
+        with g.transaction(self.db) as state:
+            self.assertNotIn('yielded', state['queue'][1])
+        self.assertFalse(b.poll())
+        b.close()
+        self.assertIn('已让过', c.poll())
+        a.close()
+        self.assertFalse(blocked.poll())
+
+    def test_four_slot_groups_require_light_history_and_budget_every_running_task(self):
+        light = dict(samples=5, peakMiB=1024, peakCpuPct=10, maxSeconds=60)
+
+        def task(ref, project, running=True, kind='medium:go', activity='test'):
+            return dict(id=ref, kind=kind, project=[project], profile=ref, running=running,
+                        activity=activity, source='命令范围')
+
+        a, b, c = (task(ref, ref) for ref in 'ABC')
+        d = task('D', 'D', running=False)
+        history = {ref: dict(light) for ref in 'ABCD'}
+        state = dict(queue=[a, b, c, d], _history=history,
+                     _growth={ref: 512 for ref in 'ABC'}, samples=[[15, 0, 0, 22]],
+                     cpu=45, disk=60, reason='', pairSince=0, slotSince20=0)
+        self.assertTrue(g.group_compatible(state, d, [a, b, c]))
+        self.assertEqual(g.pair_minimum(state, d), 20)
+        self.assertEqual(g.estimate(state, d, 22)['remainingGiB'], 19.5)
+        self.assertEqual(g.pair_blocker(state, d), '')
+        history[b['profile']]['peakCpuPct'] = 10.1
+        self.assertFalse(g.group_compatible(state, d, [a, b, c]))
+        self.assertIn('任务组合', g.pair_blocker(state, d))
+        history[b['profile']] = dict(light)
+        state['_growth'].pop(b['id'])
+        self.assertIn('完整历史', g.pair_blocker(state, d))
+
+        heavy = task('H', 'H', kind='build', activity='build')
+        mixed = dict(queue=[heavy, a, d], _history=history, _growth={'H': 0, 'A': 0},
+                     samples=[[15, 0, 0, 22]], cpu=45, disk=60, reason='', pairSince=0)
+        mixed['_history']['H'] = dict(light)
+        self.assertTrue(g.group_compatible(mixed, d, [heavy, a]))
+        self.assertEqual(g.pair_blocker(mixed, d), '')
+        mixed['_growth']['H'] = 14 * 1024
+        self.assertIn('剩 3.0 GiB', g.pair_blocker(mixed, d, free=18))
+        second_heavy = task('J', 'J', kind='build', activity='build')
+        self.assertFalse(g.group_compatible(mixed, second_heavy, [heavy, a]))
+
+    def test_runtime_yield_crosses_only_known_conflict_tasks_and_never_same_project_or_unknown(self):
+        active = dict(id='run', kind='build', project=['A'], running=True, source='完整构建或打包')
+        conflict = dict(id='blocked', kind='medium:go', project=['A'], running=False,
+                        activity='test', source='命令范围')
+        independent = dict(id='next', kind='medium:go', project=['B'], running=False,
+                           activity='test', source='命令范围')
+        chosen, skipped = g.candidate([active, conflict, independent])
+        self.assertIs(chosen, independent)
+        self.assertEqual(skipped, [conflict])
+        same_project = dict(independent, project=['A'])
+        chosen, skipped = g.candidate([active, conflict, same_project])
+        self.assertIs(chosen, conflict)
+        self.assertEqual(skipped, [])
+        unknown = dict(conflict, source='范围未知')
+        chosen, skipped = g.candidate([active, unknown, independent])
+        self.assertIs(chosen, unknown)
+        self.assertEqual(skipped, [])
+        paired = dict(conflict, peer='running-ref')
+        self.assertIs(g.candidate([active, paired, independent])[0], paired)
+
+    def test_snapshot_collects_growth_for_each_running_job(self):
+        usage = cli.guard_usage
+        active = [dict(id=ref, kind='build', running=True, profile=ref, job=ref,
+                       owners=[g.identity(os.getpid())]) for ref in ('one', 'two')]
+        for ref, peak in (('one', 4096), ('two', 8192)):
+            for _ in range(usage.MINIMUM):
+                usage.record(self.db.with_suffix('.usage.db'), ref, peak, 20, True, int(usage.time.time()), 5)
+        with g.transaction(self.db) as state:
+            state['queue'] = active
+        with (patch.object(g.win, 'OpenJobObjectW', return_value=1), patch.object(g.win, 'CloseHandle'),
+              patch('guard_usage.resident_mib', side_effect=[1024, 2048]),
+              g.closing(g.sqlite3.connect(self.db)) as db):
+            history, growth = usage.snapshot(self.db, db, None, g.win, lambda ref: ref)
+        self.assertEqual(set(growth), {'one', 'two'})
+        self.assertEqual(growth, {'one': 3072, 'two': 6144})
+        self.assertEqual(history['one']['peakMiB'], 4096)
+
+    def test_group_confirmation_requires_sender_and_exact_running_order(self):
+        light = dict(samples=5, peakMiB=1024, peakCpuPct=10, maxSeconds=60)
+        active = [dict(id=ref, kind='medium:go', project=[ref], profile=ref, running=True,
+                       activity='test', source='命令范围', owners=[g.identity(os.getpid())])
+                  for ref in ('a', 'b')]
+        waiting = dict(id='c', kind='medium:go', project=['c'], profile='c', running=False,
+                       activity='test', source='命令范围', requester=self.sender,
+                       owners=[g.identity(os.getpid())])
+        with g.transaction(self.db) as state:
+            state.update(queue=[*active, waiting], samples=[[20, 0, 0, 20]], cpu=40, disk=50,
+                         pairSince=0)
+        history = {ref: dict(light) for ref in ('a', 'b', 'c')}
+        growth = {'a': 0, 'b': 0}
+        with patch('agent_guard.guard_usage.snapshot', return_value=(history, growth)), \
+             patch('agent_guard.sample', return_value=[20, 0, 0, 20]):
+            g.pair_request('ask', 'c', ['a', 'b'], self.sender, self.db)
+            with self.assertRaises(ValueError):
+                g.pair_request('allow', 'c', ['a'], self.sender, self.db)
+            with self.assertRaises(ValueError):
+                g.pair_request('allow', 'c', ['a', 'b'], 'other-sender', self.db)
+            g.pair_request('allow', 'c', ['a', 'b'], self.sender, self.db)
+            with g.transaction(self.db) as state:
+                state['queue'][1]['id'] = 'changed'
+            with self.assertRaises(ValueError):
+                g.pair_request('allow', 'c', ['a', 'b'], self.sender, self.db)
+
+    def test_cli_pair_keeps_one_ref_and_accepts_a_complete_group(self):
+        with patch('guard_cli.pair_request') as request, patch('guard_cli.requester', return_value='sender'):
+            self.assertEqual(cli.main(['pair', 'ask', 'wait', 'run']), 0)
+            request.assert_called_with('ask', 'wait', 'run', 'sender')
+            self.assertEqual(cli.main(['pair', 'allow', 'wait', 'run-a', 'run-b']), 0)
+            request.assert_called_with('allow', 'wait', ['run-a', 'run-b'], 'sender')
 
     def test_history_rechecks_growth_at_ask_and_admission_then_runs_if_it_fits_alone(self):
         a, b = self.ticket('A', 'build'), self.ticket('B')

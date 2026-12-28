@@ -1,6 +1,6 @@
 """agent-guard status [--panel] | run [--project DIR] [--medium|--service] -- PROGRAM ARG...
 agent-guard classify [--medium|--service] -- PROGRAM ARG...
-agent-guard pair ask|allow|deny WAITING_REF RUNNING_REF"""
+agent-guard pair ask|allow|deny WAITING_REF RUNNING_REF [RUNNING_REF ...]"""
 import hashlib
 import ctypes as c
 import json
@@ -175,7 +175,7 @@ def wait_for_turn(ticket, parent, child=None):
             return
         if not announced:
             if ticket.requester:
-                print('[agent-guard] 本申请 ' + ticket.id + '，仅在 status 出现 pairWith 时可由原 Agent 询问并行',
+                print('[agent-guard] 本申请 ' + ticket.id + '，仅在 status 出现 pairWith 或 groupWith 时可由原 Agent 询问并行',
                       file=sys.stderr, flush=True)
             print(f'[agent-guard] 排队：{why}', file=sys.stderr, flush=True)
             announced = True
@@ -670,10 +670,13 @@ def main(args):
     if args in (['status'], ['status', '--panel']):
         print(json.dumps(status(panel=len(args) > 1), ensure_ascii=False))
         return 0
-    if len(args) == 4 and args[0] == 'pair' and args[1] in ('ask', 'allow', 'deny'):
-        pair_request(*args[1:], requester())
-        print({'ask':'请在原对话询问；未确认按原位单独跑', 'allow':'已登记这两项的单次同意，仍须满足负载条件',
-               'deny':'保留原位单独运行'}[args[1]])
+    if len(args) >= 4 and args[0] == 'pair' and args[1] in ('ask', 'allow', 'deny'):
+        action, waiting, *running = args[1:]
+        peer = running[0] if len(running) == 1 else running
+        pair_request(action, waiting, peer, requester())
+        print({'ask':'请在原对话询问；未确认按原顺序单独跑',
+               'allow':'已登记这组任务的单次同意，仍须满足负载条件',
+               'deny':'保留原顺序单独运行'}[action])
         return 0
     if len(args) > 3 and args[:2] == ['run', '--project']:
         # 从通用会话出发也必须以实际目录执行并复验，不能只贴一个项目名。

@@ -237,7 +237,7 @@ def light(usage):
 
 
 def snapshot(path, queue_db, incoming, win, job_name):
-    """写锁外读取历史，版本和运行申请分别匹配，不能把旧搭档的增长量套到新任务。"""
+    """写锁外读取全部运行作业的历史和当前工作集，缺一项就不提供完整余量估算。"""
     path = path.with_suffix('.usage.db')
     history, growth = {}, {}
     try:
@@ -247,26 +247,24 @@ def snapshot(path, queue_db, incoming, win, job_name):
         queue = json.loads(row[0])['queue'] if row else []
         profiles = {q.get('profile') for q in queue} | {incoming}
         profiles.discard(None)
-        if not profiles:
-            return history, growth
-        now = int(time.time())
-        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
-            history = {key: summary(db, key, now) for key in profiles}
-        if not queue or not queue[0]['running'] or any(q['running'] for q in queue[1:]):
-            return history, growth
-        active = queue[0]
-        peak = history.get(active.get('profile'), {}).get('peakMiB')
-        if not peak or not (incoming or len(queue) > 1):
-            return history, growth
-        job = c.c_void_p(win.OpenJobObjectW(4, False, job_name(active.get('job', active['id']))))
-        if job:
+        if profiles:
+            now = int(time.time())
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.1)) as db:
+                history = {key: summary(db, key, now) for key in profiles}
+        for active in (q for q in queue if q['running']):
+            peak = history.get(active.get('profile'), {}).get('peakMiB')
+            if not peak:
+                continue
+            job = c.c_void_p(win.OpenJobObjectW(4, False, job_name(active.get('job', active['id']))))
+            if not job:
+                continue
             try:
                 current = resident_mib(win, job, active['owners'][0][0])
             finally:
                 win.CloseHandle(job)
             if current:
-                # 超出历史峰值的部分已从系统可用内存扣除，不能再加回或漏算下一项。
+                # 超出历史峰值的部分已从系统可用内存扣除，不再重复计入剩余增长。
                 growth[active['id']] = max(0, peak - current)
     except (AttributeError, OSError, sqlite3.Error, TypeError, ValueError):
-        pass  # 用量库不可读或作业已结束，保留原来的门槛和串行路径。
+        pass  # 缺失读数时仍保留已知用量；第三、四项必须有完整读数。
     return history, growth

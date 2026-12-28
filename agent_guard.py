@@ -18,7 +18,8 @@ FIRST_FREE = 8  # GiB，普通任务的首个名额，不下调服务和虚拟�
 STARTUP_HOLD, STARTUP_FREE = 12, 14
 BUSY, COOL = 70, 60
 PAIR_CPU, PAIR_DISK, PAIR_FREE = 45, 60, 18
-LIGHT_PAIR_FREE = 14
+LIGHT_PAIR_FREE, FOURTH_FREE = 14, 20
+MAX_TASKS = 4
 DISK_BUSY, DISK_COOL = 95, 80
 win = c.WinDLL('kernel32', use_last_error=True)
 win.OpenProcess.restype = c.c_void_p
@@ -219,6 +220,7 @@ def observe(state, point):
             history.clear()
             state.pop('pairSince', None)
             state.pop('lightPairSince', None)
+            state.pop('slotSince20', None)
             for gate, _, _ in gates:
                 gate.pop('coolSince', None)
     if history and now - history[-1][0] < 0.5:
@@ -234,6 +236,8 @@ def observe(state, point):
             state.pop('pairSince', None)
         if missing or free < LIGHT_PAIR_FREE:
             state.pop('lightPairSince', None)
+        if missing or free < FOURTH_FREE:
+            state.pop('slotSince20', None)
         if head and head.get('recoveryPoints') and (missing or free < minimum):
             head.pop('recoveryPoints')
             head['lastBreak'] = f'内存低于 {minimum} GB' if free < minimum else '磁盘读数不全'
@@ -278,7 +282,8 @@ def observe(state, point):
     # 放行与展示分开：缺盘、计数回退、超线都不能沿用上一段的稳定时间。
     stable = (not listener_busy(state) and not state['reason'] and complete and disk is not None
               and disk <= PAIR_DISK and cpu is not None and cpu <= PAIR_CPU)
-    for key, minimum in (('pairSince', PAIR_FREE), ('lightPairSince', LIGHT_PAIR_FREE)):
+    for key, minimum in (('pairSince', PAIR_FREE), ('lightPairSince', LIGHT_PAIR_FREE),
+                         ('slotSince20', FOURTH_FREE)):
         if stable and free >= minimum:
             state.setdefault(key, now)
         else:
@@ -393,25 +398,32 @@ def conflict(active, item):
     return ''
 
 
-
-
-def candidate(queue):
+def candidate(queue, state=None):
     running = [q for q in queue if q['running']]
     waiting = [q for q in queue if not q['running']]
-    if not waiting or len(running) >= 2:
+    if not waiting or len(running) >= MAX_TASKS:
         return None, None
     first = waiting[0]
-    # 只越过连续、确定被阻挡的重任务。确认未到、资源不足或前项已让过都不是插队理由。
-    if running and running[0].get('project'):
-        active = running[0]
-        for index, item in enumerate(waiting):
-            if not item.get('project') or item.get('yielded'):
+    if not running:
+        return first, []
+    # 只跳过确定有项目或重任务冲突的连续申请。资源、历史或答复不足不构成让行。
+    busy = {key for q in running for key in q.get('project') or ()}
+    heavy = any(category(q) == 'heavy' for q in running)
+    skipped = set()
+    for index, item in enumerate(waiting):
+        project = item.get('project')
+        if (not project or not known_scope(item) or is_startup(item)
+                or item.get('activity') in ('dev-build', 'rebuild')):
+            break
+        if busy.intersection(project) or (heavy and category(item) == 'heavy'):
+            if item.get('yielded') or item.get('peer') or item.get('decision'):
                 break
-            if category(item) == 'medium' and not conflict(active, item):
-                return item, waiting[:index]
-            if (category(item) != 'heavy' or is_startup(item) or item.get('activity') in ('dev-build', 'rebuild')
-                    or not known_scope(item) or not conflict(active, item)):
-                break
+            skipped.update(project)
+            continue
+        if (index and category(item) == 'medium' and skipped.isdisjoint(project)
+                and group_compatible(state or {}, item, running)):
+            return item, waiting[:index]
+        break
     return first, []
 
 
@@ -452,27 +464,38 @@ def review_peer(state, item):
         return peer['id'] if chosen is peer and not conflict(probe, peer) else None
     return active['id'] if chosen is probe and not conflict(active, probe) else None
 
+
+def light_task(state, item):
+    return (category(item) == 'medium' and item.get('activity') in ('test', 'check')
+            and guard_usage.light(state.get('_history', {}).get(item.get('profile'), {})))
+
+
+def group_compatible(state, item, running):
+    group = [*running, item]
+    # 核对整组，不能只比较候选与第一项，也不能把独占任务当成普通的重任务。
+    if not running or len(group) > MAX_TASKS or any(
+            conflict(left, right) for i, left in enumerate(running) for right in group[i+1:]):
+        return False
+    return len(running) == 1 or all(category(q) == 'heavy' or light_task(state, q) for q in group)
+
+
 def pair_minimum(state, item):
-    # 只放宽两个已核实局部测试/检查的内存线。当前作业读数缺失或任一份历史失效，退回普通窗口。
-    queue = state['queue']
-    if not item or not queue or not queue[0]['running'] or conflict(queue[0], item):
-        return PAIR_FREE
-    if queue[0]['id'] not in state.get('_growth', {}):
-        return PAIR_FREE
-    history = state.get('_history', {})
-    for task in (queue[0], item):
-        if (category(task) != 'medium' or task.get('activity') not in ('test', 'check')
-                or not guard_usage.light(history.get(task.get('profile'), {}))):
-            return PAIR_FREE
-    return LIGHT_PAIR_FREE
+    running = [q for q in state.get('queue', ()) if q['running']]
+    if len(running) >= 3:
+        return FOURTH_FREE
+    if (len(running) == 1 and item and running[0]['id'] in state.get('_growth', {})
+            and group_compatible(state, item, running) and all(light_task(state, q) for q in [*running, item])):
+        return LIGHT_PAIR_FREE
+    return PAIR_FREE
 
 
-def pair_seconds(state, minimum=PAIR_FREE):
+def pair_seconds(state, minimum=PAIR_FREE, running_count=1):
     samples = state.get('samples')
-    key = 'lightPairSince' if minimum == LIGHT_PAIR_FREE else 'pairSince'
+    required = WINDOW if running_count >= 2 else RECOVERY
+    key = {LIGHT_PAIR_FREE: 'lightPairSince', FOURTH_FREE: 'slotSince20'}.get(minimum, 'pairSince')
     if key not in state or not samples:
         return None
-    return max(0, RECOVERY - int(samples[-1][0] - state[key]))
+    return max(0, required - int(samples[-1][0] - state[key]))
 
 
 def reserve_reason(left, action):
@@ -497,20 +520,22 @@ def solo_blocker(state, item, free):
 
 
 def estimate(state, item, free):
-    active = state['queue'][0]
+    running = [q for q in state['queue'] if q['running']]
     history = state.get('_history', {})
-    waiting = history.get(item.get('profile'), {}).get('peakMiB')
-    growth = state.get('_growth', {}).get(active['id'])
-    if not waiting or growth is None:
-        missing = not waiting or not history.get(active.get('profile'), {}).get('peakMiB')
-        partial = dict(note='样本不足' if missing else '运行项用量不完整')
-        # 只知道其中一项的用量也可能已超过预算，不给不完整的估算报精确余量。
-        if free - ((waiting or 0) + (growth or 0)) / 1024 < FIRST_FREE:
-            partial['blocker'] = f'已知用量扣除后不足 {FIRST_FREE} GiB，暂不并行'
-        return partial
-    left = free - (growth + waiting) / 1024
+    growth = state.get('_growth', {})
+    candidate_peak = history.get(item.get('profile'), {}).get('peakMiB')
+    missing_history = not candidate_peak or any(not history.get(q.get('profile'), {}).get('peakMiB') for q in running)
+    missing_growth = any(q['id'] not in growth for q in running)
+    if missing_history or missing_growth:
+        result = dict(note='样本不足' if missing_history else '运行项用量不完整')
+        known = (candidate_peak or 0) + sum(growth.get(q['id'], 0) for q in running)
+        if free - known / 1024 < FIRST_FREE:
+            result['blocker'] = f'已知用量扣除后不足 {FIRST_FREE} GiB，暂不并行'
+        return result
+    total_growth = sum(growth[q['id']] for q in running)
+    left = free - (total_growth + candidate_peak) / 1024
     result = dict(note='历史估算', remainingGiB=round(left, 2), reserveGiB=FIRST_FREE,
-                  growthMiB=growth, pendingMiB=waiting, meetsReserve=left >= FIRST_FREE)
+                  growthMiB=total_growth, pendingMiB=candidate_peak, meetsReserve=left >= FIRST_FREE)
     if left < FIRST_FREE:
         result['blocker'] = reserve_reason(left, '并行')
     return result
@@ -519,29 +544,36 @@ def estimate(state, item, free):
 def pair_blocker(state, item, recent=True, free=float('inf')):
     if not recent or not state.get('samples'):
         return '等待新的负载读数'
+    running = [q for q in state['queue'] if q['running']]
+    if not running or len(running) >= MAX_TASKS:
+        return '当前并行名额不可扩展'
+    if not group_compatible(state, item, running):
+        return '任务组合不符合要求：第 3、4 项除一个大任务外只允许历史低负载测试或检查'
     free = min(free, state['samples'][-1][3])
     minimum = pair_minimum(state, item)
     if free < minimum:
-        return f'第二名额需 {minimum} GiB，当前可用 {free:.1f} GiB'
+        return f'新增名额需 {minimum} GiB，当前可用 {free:.1f} GiB'
     if state.get('reason'):
         return state['reason']
-    for key, label, limit in [('cpu', 'CPU', PAIR_CPU), ('disk', '最忙磁盘', PAIR_DISK)]:
-        if state.get(key) is not None and state[key] > limit:
-            return f'第二名额需{label}不超过 {limit}%'
-    blocker = estimate(state, item, free).get('blocker')
-    if blocker:
-        return blocker
-    seconds = pair_seconds(state, minimum)
-    if seconds is None:
-        return '等电脑有足够余量再开第二项'
-    return f'再稳定约 {seconds} 秒可开第二项' if seconds else ''
+    if state.get('cpu') is None or state.get('disk') is None:
+        return '等待完整的 CPU 和磁盘负载读数'
+    if state['cpu'] > PAIR_CPU or state['disk'] > PAIR_DISK:
+        return f'新增名额需 CPU 不超过 {PAIR_CPU}%、最忙磁盘不超过 {PAIR_DISK}%'
+    trial = estimate(state, item, free)
+    if trial.get('blocker'):
+        return trial['blocker']
+    if len(running) >= 2 and 'remainingGiB' not in trial:
+        return '缺少完整历史或实时用量读数，暂不并行'
+    minimum_seconds = pair_seconds(state, minimum, len(running))
+    if minimum_seconds is None:
+        return '等电脑有足够余量再增加并行项'
+    return f'再稳定约 {minimum_seconds} 秒可增加并行项' if minimum_seconds else ''
 
 
 def can_ask(state, item, now, free):
     samples = state.get('samples')
     return (not listener_busy(state) and samples and 0 <= now - samples[-1][0] <= 6
             and not pair_blocker(state, item, free=free))
-
 
 def history_first(state):
     """普通队首已能启动时，只允许已核实的小任务越过连续的大任务一次。"""
@@ -607,21 +639,22 @@ def waiting_reason(state, item, recent=True, free=float('inf')):
         return '监听服务负载回升，等它稳定后再启动'
     queue = state['queue']
     running = [q for q in queue if q['running']]
-    if len(running) >= 2:
-        return '两个名额都在使用中'
-    chosen, _ = candidate(queue)
+    if len(running) >= MAX_TASKS:
+        return '4 个并行名额都在使用中'
+    chosen, _ = candidate(queue, state)
     if running:
-        active = running[0]
-        why = conflict(active, item)
-        if why:
-            return why
+        for active in running:
+            why = conflict(active, item)
+            if why:
+                return why
         if item is not chosen:
-            return '前面的大任务已让过一次' if chosen and chosen.get('yielded') else '按顺序等待前面的任务'
+            return '前面的任务已让过一次' if chosen and chosen.get('yielded') else '按顺序等待前面的任务'
         blocker = pair_blocker(state, item, recent, free)
         if blocker:
             return blocker
-        if item.get('peer') != active['id']:
-            return '未确认这两项并行，按顺序单独跑'
+        if (item.get('peer') != [q['id'] for q in running] or not item.get('requester')
+                or item.get('pairedSender') != item['requester']):
+            return '未确认这组任务并行，按顺序单独跑'
         if item.get('decision') == 'asking':
             return '等你在原对话确认'
         if item.get('decision') != 'allow':
@@ -658,23 +691,29 @@ def waiting_reason(state, item, recent=True, free=float('inf')):
 
 def pair_request(action, request, peer, sender, path=DB):
     # sender 由 CLI 核对真实父子进程，不能用面板里的终端标签充当确认凭证。
+    if action not in ('ask', 'allow', 'deny'):
+        raise ValueError('并行确认操作无效')
     if action == 'ask':
         now, _, _, free = sample()[:4]
-    with transaction(path, schedule=action == 'ask') as state:
+    with transaction(path, schedule=True) as state:
         queue = state['queue']
-        item, _ = candidate(queue)
-        active = next((q for q in queue if q['running']), None)
-        if (not item or not active or item['id'] != request or active['id'] != peer
-                or conflict(active, item) or not sender or item.get('requester') != sender):
+        item, _ = candidate(queue, state)
+        running = [q for q in queue if q['running']]
+        expected = [q['id'] for q in running]
+        supplied = list(peer) if isinstance(peer, (list, tuple)) else [peer]
+        if (not item or not running or item['id'] != request or supplied != expected
+                or not sender or item.get('requester') != sender):
             raise ValueError('配对已变更或不是原申请方；保留串行，不要重发命令')
-        if action == 'ask' and 'peer' not in item:
-            if not can_ask(state, item, now, free):
-                raise ValueError('第二名额尚未达标，原申请继续排队')
-            item.update(peer=peer, decision='asking')
-        elif action in ('allow', 'deny') and item.get('peer') == peer and item.get('decision') == 'asking':
+        if action == 'ask':
+            if item.get('peer') == expected or not can_ask(state, item, now, free):
+                raise ValueError('新增名额尚未达标或询问已登记，原申请继续排队')
+            # 整组绑定原申请和全部运行引用，成员变化后必须重新询问。
+            item.update(peer=expected, pairedSender=sender, decision='asking')
+        elif (item.get('peer') == expected and item.get('pairedSender') == sender
+              and item.get('decision') == 'asking'):
             item['decision'] = action
         else:
-            raise ValueError('本次询问已处理或未登记，不可重复确认')
+            raise ValueError('本次整组询问已变更或处理，不可重复确认')
 
 
 class Ticket:
@@ -770,7 +809,7 @@ class Ticket:
                 if self.kind in EXCLUSIVE and first is not item:
                     return f'前面有 {first["kind"]} ({first["owner"]})：{reason}'
                 return reason
-            _, earlier = candidate(queue)
+            _, earlier = candidate(queue, state)
             if not queue[0]['running'] and item is not queue[0]:
                 earlier_priority = history_first(state) is item
                 # 同一写事务内，只有通过单跑检查的任务能走到这里。暂停队首的资源等待计时。
@@ -780,14 +819,14 @@ class Ticket:
                 head.pop('recoveryPoints', None)
                 item['soloMedium'] = True
                 if earlier_priority:
-                    # 真正启动才记一次让行。和第二名额共用标记，避免同一项被连续越过。
+                    # 与冲突让行共用一次机会，实际启动才计数。
                     for skipped in queue[:queue.index(item)]:
                         skipped['yielded'] = True
                     item['historyFirst'] = True
                 queue.remove(item)
                 queue.insert(0, item)
             elif earlier:
-                # 真正取得第二名额才消费让行次数，运行项排在等待项之前。
+                # 只有获准的任务进入运行区，原等待项仍按原序排在运行区后。
                 for skipped in earlier:
                     skipped['yielded'] = True
                 queue.remove(item)
@@ -796,6 +835,7 @@ class Ticket:
             item.pop('recoveryPoints', None)
             state.pop('pairSince', None)
             state.pop('lightPairSince', None)
+            state.pop('slotSince20', None)
         self.admitted = True
         return ''
 
@@ -817,6 +857,7 @@ class Ticket:
                 if busy:
                     state.pop('pairSince', None)
                     state.pop('lightPairSince', None)
+                    state.pop('slotSince20', None)
 
     def close(self, *, listening=False):
         with transaction(self.path) as state:
@@ -865,28 +906,35 @@ def status(path=DB, *, panel=False):
                       detached=bool(q['running'] and identity(q['owners'][0][0]) != q['owners'][0]))
                  for q in state['queue']]
         # 面板不提供配对入口。只有本机 CLI 返回队列引用，回传仍须核对申请方进程。
-        next_item, _ = candidate(state['queue'])
-        active = next((e for e in state['queue'] if e['running']), None)
+        next_item, _ = candidate(state['queue'], state)
+        active = [e for e in state['queue'] if e['running']]
         if not panel:
             for task, entry in zip(tasks, state['queue']):
                 task['ref'] = entry['id']
-                if (active and entry is next_item and entry.get('requester') and not entry.get('peer')
-                        and not conflict(active, entry) and can_ask(state, entry, now, free)):
-                    task['pairWith'] = active['id']
-        # 这是此刻已有条件放行的项数，不预测下一轮采样或用户的决定。
+                if (active and entry is next_item and entry.get('requester')
+                        and entry.get('peer') != [q['id'] for q in active] and can_ask(state, entry, now, free)):
+                    if len(active) == 1:
+                        task['pairWith'] = active[0]['id']
+                    else:
+                        task['groupWith'] = [q['id'] for q in active]
         ready = any(task['state'] == 'queued' and not task['waitReason'] for task in tasks)
+        minimum = pair_minimum(state, next_item)
+        running_count = len(active)
+        stable_seconds = WINDOW if running_count >= 2 else RECOVERY
         info = dict(availableGiB=round(free, 2), cpu15s=state['cpu'] if recent else None,
                     disk15s=state.get('disk') if recent else None,
-                    maxTasks=2, readyTasks=int(ready), pairFree=pair_minimum(state, next_item),
-                    pairWait=pair_seconds(state, pair_minimum(state, next_item)) if recent else None,
-                    samplingReason=gate.get('reason') if recent else None, tasks=tasks)
+                    maxTasks=MAX_TASKS, readyTasks=int(ready), pairFree=minimum,
+                    pairWait=pair_seconds(state, minimum, running_count) if recent and 0 < running_count < MAX_TASKS else None,
+                    pairStableSeconds=stable_seconds, samplingReason=gate.get('reason') if recent else None,
+                    tasks=tasks)
         if state.get('listeners'):
             info['listeners'] = [dict(owner=s['owner'], busy=s['busy']) for s in state['listeners'].values()]
         for row, entry in zip(tasks, state['queue']):
             if entry.get('profile'):
                 row['usage'] = state['_history'].get(entry['profile'], dict(samples=0, minimum=guard_usage.MINIMUM))
             if (active and entry is next_item and entry.get('decision') != 'deny'
-                    and not conflict(active, entry) and (entry.get('profile') or active.get('profile'))):
+                    and group_compatible(state, entry, active)
+                    and (entry.get('profile') or any(q.get('profile') for q in active))):
                 row['trial'] = estimate(state, entry, checked_free)
             if entry.get('historyFirst'):
                 row['historyFirst'] = True
@@ -918,7 +966,7 @@ def status(path=DB, *, panel=False):
                         diskTicks=disks() if info['disk15s'] is None else {})
         info.update(gate=None,
                     limits=dict(memoryLow=high, memoryHigh=high, memoryHold=low, cpuHigh=BUSY, cpuLow=COOL,
-                                pairCpu=PAIR_CPU, pairDisk=PAIR_DISK, pairFree=info['pairFree'],
+                                pairCpu=PAIR_CPU, pairDisk=PAIR_DISK, pairFree=info['pairFree'], pairStableSeconds=info['pairStableSeconds'],
                                 flexWindow=FLEX_WINDOW, flexTail=FLEX_TAIL,
                                 diskHigh=DISK_BUSY, diskLow=DISK_COOL, windowSeconds=WINDOW,
                                 recoverySeconds=RECOVERY))
