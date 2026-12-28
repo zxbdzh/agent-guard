@@ -1,4 +1,4 @@
-"""Windows 本机任务队列。仅等待者采样，不保存命令、参数、设备凭据或工作目录。"""
+"""Windows 本机任务队列。仅等待者采样，不保存命令原文、参数、设备凭据或工作目录。"""
 import ctypes as c
 import json
 import os
@@ -372,6 +372,46 @@ def category(item):
 
 RECOGNITION_BUCKETS = ('local', 'ai', 'unknown')
 AI_VERIFIED = ('模型建议，已核实单项目检查', '模型建议，已核实构建入口')
+UNKNOWN_PROJECT = '项目未核实'
+UNKNOWN_COMMAND = '命令未识别'
+UNKNOWN_LIMIT = 100
+UNKNOWN_COMMAND_ACTIONS = {
+    'python': ('<脚本>.py', '-m pytest', '-m unittest'), 'node': ('<脚本>.js', '--test'),
+    'pwsh': ('<脚本>.ps1',), 'cmd': (), 'bash': (), 'sh': (), 'wsl': (),
+    **dict.fromkeys(('npm', 'pnpm', 'yarn', 'bun'), ('run', 'exec', 'test')),
+    'npx': (), 'go': ('build', 'test', 'vet', 'run', 'tool mygo dev'),
+    'cargo': ('build', 'test', 'check', 'clippy', 'run'), 'gradle': (),
+    'dotnet': ('build', 'test', 'run', 'publish'), 'cmake': ('--build',), 'ninja': (),
+    'pytest': (), 'vitest': ('run',), 'jest': (), 'tsc': ('--noEmit',), 'vue-tsc': ('--noEmit',),
+    'svelte-check': (), 'vite': ('build',), 'electron-builder': (), 'pyinstaller': (),
+}
+_UNKNOWN_COMMANDS = {UNKNOWN_COMMAND, *UNKNOWN_COMMAND_ACTIONS,
+                     *(f'{tool} {action}' for tool, actions in UNKNOWN_COMMAND_ACTIONS.items() for action in actions)}
+_NO_AI_HINT = '无安全线索，未调用'
+_UNKNOWN_AI_STATE = '复核状态未确认'
+_AI_HISTORY = {
+    '正在识别用途': '尚未取得复核结果',
+    '没有可复核的调度冲突': '等待复核条件，未调用',
+    '排队条件已变化': '排队条件已变化，未采用结果',
+    '入口或范围已变化': '入口或范围已变化，未采用结果',
+    '未接入识别适配器': '未接入适配器，未调用模型',
+    '识别未开启或配置未核实': '未启用或配置未核实，未调用模型',
+    **{status: status for status in ('识别服务不可用', '识别服务认证失败', '未能确定用途',
+                                      '回复格式无效', '识别失败', '配置已变化', '识别超时')},
+    **{f'建议为{purpose}，未改变调度': f'仅建议用途：{purpose}'
+       for purpose in ('测试', '检查', '构建', '打包', '开发服务')},
+}
+_UNKNOWN_AI = {_NO_AI_HINT, _UNKNOWN_AI_STATE, *_AI_HISTORY.values()}
+_UNKNOWN_REASONS = {
+    'wsl': 'WSL 或其包装入口的执行范围未核实',
+    '模型建议，范围未核实': '用途建议不足以核实执行范围',
+    '自定义检查待识别': '自定义检查入口尚未复核，执行范围未核实',
+    '自定义构建待识别': '自定义构建入口尚未复核，执行范围未核实',
+    '脚本用途待核实': '脚本线索不足以核实执行范围',
+    'no-hint': '本地规则无法核实执行范围，且无安全复核线索',
+    'unverified': '本地规则及复核均未能核实执行范围',
+}
+_UNKNOWN_FIELDS = {'project', 'at', 'command', 'reason', 'ai'}
 
 
 def known_scope(item):
@@ -407,6 +447,35 @@ def recognition_summary(days, today=None):
     return dict(total=sum(counts.values()), **counts)
 
 
+def _safe_project_name(name):
+    # 只接受已核实项目传入的短名；明显像路径、账号或凭据的名字也不留存。
+    return (type(name) is str and len(name) <= 48 and (name == UNKNOWN_PROJECT or (
+        re.fullmatch(r'[\w-]+(?:[. ][\w-]+)*', name) and any(ch.isalpha() for ch in name)
+        and not re.search(r'(?i)[a-z0-9]{20,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'
+                          r'|(?:^|[_. -])(?:pass(?:word|wd)|secret|token|api[-_]?key)(?:$|[_. -])'
+                          r'|^(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)', name))))
+
+
+def _unknown_time(value):
+    return type(value) is int and 0 <= value <= 253402300799  # UTC 年份不超过 9999。
+
+
+def unknown_records(items):
+    """校验本机设置读取的历史，只返回最多 100 条脱敏记录（保留归还顺序）。"""
+    if type(items) is not list:
+        return []
+    records = []
+    for row in items:
+        if (type(row) is dict and row.keys() == _UNKNOWN_FIELDS and _unknown_time(row['at'])
+                and _safe_project_name(row['project'])
+                and type(row['command']) is str and row['command'] in _UNKNOWN_COMMANDS
+                and type(row['reason']) is str and row['reason'] in _UNKNOWN_REASONS.values()
+                and type(row['ai']) is str and row['ai'] in _UNKNOWN_AI):
+            records.append(row.copy())
+            if len(records) == UNKNOWN_LIMIT:
+                break
+    return records
+
 def _record_recognition(state, item):
     # 只在移除已放行申请的同一事务计一次，轮询、未放行取消和重复关闭都不计。
     source = item.get('source')
@@ -420,6 +489,25 @@ def _record_recognition(state, item):
     counts = days.setdefault(today.isoformat(), dict.fromkeys(RECOGNITION_BUCKETS, 0))
     counts[bucket] += 1
     state['recognitionDays'] = days
+    at = item.get('admittedAt')
+    if bucket != 'unknown' or not _unknown_time(at):
+        return  # 旧票据没有墙钟放行时间；只沿用原有计数，不补造历史。
+    project, command = item.get('historyProject'), item.get('historyCommand')
+    ai_reason = item.get('aiReason')
+    # 只报告原队列已观察到的复核状态，不能从候选线索或已排队推断模型调用成功。
+    if type(ai_reason) is str:
+        ai = _AI_HISTORY.get(ai_reason, _UNKNOWN_AI_STATE)
+    else:
+        ai = _NO_AI_HINT if ai_reason is None and source == '范围未知' else _UNKNOWN_AI_STATE
+    fallback = 'no-hint' if ai == _NO_AI_HINT else 'unverified'
+    reason = _UNKNOWN_REASONS.get('wsl' if item.get('kind') == 'wsl' else source, _UNKNOWN_REASONS[fallback])
+    record = dict(project=project if _safe_project_name(project) else UNKNOWN_PROJECT, at=at,
+                  command=command if type(command) is str and command in _UNKNOWN_COMMANDS else UNKNOWN_COMMAND,
+                  reason=reason, ai=ai)
+    previous = state.get('unknownTasks')
+    # 归还时最多检查一页旧记录；畸形历史不能在调度事务里拉长清理时间。
+    kept = unknown_records(previous[:UNKNOWN_LIMIT]) if type(previous) is list else []
+    state['unknownTasks'] = [record, *kept[:UNKNOWN_LIMIT - 1]]
 
 def conflict(active, item):
     if active.get('historyFirst'):
@@ -768,12 +856,14 @@ def pair_request(action, request, peer, sender, path=DB):
 
 class Ticket:
     def __init__(self, kind, owner=None, path=DB, *, project=None, service=False, requester=None,
-                 activity=None):
+                 activity=None, project_name=None, command=None):
         self.activity = activity
         self.source = None
         self.review = None
         self.profile = None
         self.project = project
+        self.project_name = project_name if project and _safe_project_name(project_name) else None
+        self.command = command if type(command) is str and command in _UNKNOWN_COMMANDS else None
         self.service = service
         self.requester = requester
         self.path = path
@@ -881,7 +971,14 @@ class Ticket:
                     skipped['yielded'] = True
                 queue.remove(item)
                 queue.insert(queue.index(earlier[0]), item)
+            # 用墙钟记放行日期；运行和等待计时仍只用单调时钟。
             item.update(running=True, runAt=time.monotonic())
+            if item.get('source') and not known_scope(item) and self.kind not in EXCLUSIVE:
+                item['admittedAt'] = int(time.time())
+                if self.project_name:
+                    item['historyProject'] = self.project_name
+                if self.command:
+                    item['historyCommand'] = self.command
             item.pop('recoveryPoints', None)
             state.pop('pairSince', None)
             state.pop('lightPairSince', None)

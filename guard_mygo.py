@@ -123,7 +123,8 @@ def supervise(child, first, folder, acquire, *, quiet=None):
                 print(f'[agent-guard] {reason}，已归还名额', file=sys.stderr, flush=True)
             if not ticket.admitted and request.exists():
                 ticket = Ticket(first.kind, first.owner, first.path, project=first.project,
-                                activity='interactive' if quiet else 'rebuild')
+                                activity='interactive' if quiet else 'rebuild',
+                                project_name=first.project_name, command=first.command)
                 ticket.source = first.source
                 acquire(ticket, child)
                 if child.poll() is not None:

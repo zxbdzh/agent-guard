@@ -14,7 +14,8 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent_guard import NOTICE, Ticket, check, identity, inherited_slot, job_name, pair_request, status, win
+from agent_guard import (NOTICE, UNKNOWN_COMMAND, UNKNOWN_COMMAND_ACTIONS, Ticket, check, identity,
+                         inherited_slot, job_name, known_scope, pair_request, status, win)
 import guard_scope as scope
 import guard_usage
 import guard_mygo
@@ -404,6 +405,35 @@ def identify(argv, medium=False, service=False):
     return scope.inspect(argv, category, activity(argv, category))
 
 
+def command_label(argv):
+    # 只取固定工具及动作；脚本模式识别扩展名，绝不拼入用户文件名或参数。
+    tool = Path(argv[0]).stem.lower()
+    tool = {'python3': 'python', 'py': 'python', 'powershell': 'pwsh', 'gradlew': 'gradle'}.get(tool, tool)
+    if tool not in UNKNOWN_COMMAND_ACTIONS:
+        return UNKNOWN_COMMAND
+    offset = 1
+    while offset < len(argv):
+        if argv[offset] in scope.INTERPRETER_FLAGS.get(tool, ()):
+            offset += 1
+        elif tool == 'python' and argv[offset:offset+2] == ['-X', 'utf8']:
+            offset += 2
+        else:
+            break
+    args = argv[offset:]
+    action = args[0] if args else ''
+    if tool == 'python' and args[:1] == ['-m'] and len(args) >= 2:
+        action = '-m ' + args[1]
+    elif tool == 'go' and args[:3] == ['tool', 'mygo', 'dev']:
+        action = 'tool mygo dev'
+    elif tool in scope.SCRIPTS:
+        filename = args[1] if tool == 'pwsh' and action.lower() == '-file' and len(args) > 1 else action
+        if not filename.startswith('-') and filename.lower().endswith(scope.SCRIPTS[tool]):
+            action = {'python': '<脚本>.py', 'node': '<脚本>.js', 'pwsh': '<脚本>.ps1'}[tool]
+    if tool in scope.MANAGERS and action == 'run-script':
+        action = 'run'
+    return f'{tool} {action}' if action in UNKNOWN_COMMAND_ACTIONS[tool] else tool
+
+
 def dotnet_target(argv):
     # 通用目录中运行的 .NET 工具可能显式指向另一个仓库，不能把目录标签当成实际项目。
     if Path(argv[0]).stem.lower() != 'dotnet' or argv[1:2] not in (['test'], ['build'], ['run']):
@@ -468,13 +498,14 @@ def repository_keys(directory):
     return [hashlib.sha256(key.encode()).hexdigest() for key in keys]
 
 
-def project_keys(argv, evidence=None):
+def project_keys(argv, evidence=None, *, label=None):
     if evidence and evidence.wrapped:
         # 单步脚本已逐字核对且没有切换目录，按真实测试目标检查项目边界，而不是按临时目录。
         argv = evidence.wrapped
     if Path(argv[0]).stem.lower() == 'wsl' or (evidence and evidence.hint[:1] == ('wsl',)):
         # 只用发起仓库维护同项目排队顺序。Linux 路径不能证明执行范围或获得并行资格。
         argv = argv[:1]
+        label = None  # 发起仓库不代表 WSL 里的实际项目。
     # 不记录项目路径或仓库地址。工作树的公共目录相同；另一个副本尽量按同源合并。
     if any(os.getenv(key) for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR')):
         return None
@@ -490,7 +521,10 @@ def project_keys(argv, evidence=None):
                 return repository_keys(target.parent)
             except (OSError, ValueError, subprocess.SubprocessError):
                 return None
-        return scope.standalone_keys(evidence) if evidence else None
+        keys = scope.standalone_keys(evidence) if evidence else None
+        if keys and label is not None:
+            label(cwd.name)  # 仅采用 standalone_keys 已核实的项目根目录名。
+        return keys
     if any(x in ('-C','-f','-S','--cwd','--dir','--project-dir','--manifest-path','--prefix','--chdir')
            or (x == '-p' and (Path(argv[0]).stem.lower() in ('gradle','gradlew','pnpm') or gradle_main(argv)))
            or x.startswith(('-C','--cwd=', '--dir=', '--project-dir=', '--prefix=', '--manifest-path=', '--chdir='))
@@ -510,7 +544,11 @@ def project_keys(argv, evidence=None):
         if path.is_absolute() or '..' in path.parts or '/' in value or '\\' in value:
             if not path.resolve().is_relative_to(top):
                 return None
-    return repository_keys(cwd)
+    keys = repository_keys(cwd)
+    if keys and label is not None:
+        # 复用已核对的工作树根名，不额外调用 Git，也不从远程地址提取显示名。
+        label(top.name)
+    return keys
 
 
 def workspace(here=None):
@@ -562,9 +600,12 @@ def run(argv, medium=False, service=False):
     executable = Path(args[0]).stat()
     directory, head = workspace()
     target = target_state(argv, evidence)
-    project = project_keys(argv, evidence)
+    project_label = []
+    unknown = not known_scope(dict(kind=kind, source=evidence.source)) or bool(evidence.hint)
+    project = project_keys(argv, evidence, label=project_label.append if unknown else None)
     ticket = Ticket('medium:' + kind if medium else kind, project=project, activity=evidence.activity,
-                    service=group == 'service', requester=requester(parent=True) if project and evidence.activity != 'dev-build' else None)
+                    service=group == 'service', requester=requester(parent=True) if project and evidence.activity != 'dev-build' else None,
+                    project_name=project_label[0] if project_label else None, command=command_label(argv) if unknown else None)
     ticket.source = evidence.source
     # 外部守护进程和长期服务无法按单个作业归因；工作区、入口或任务定义改变后不借用旧样本。
     if ((project or evidence.hint) and group != 'service' and evidence.activity not in ('dev-build', 'dev') and evidence.source != '范围未知'

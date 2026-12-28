@@ -799,6 +799,15 @@ class Admission(unittest.TestCase):
             keys = cli.project_keys(test)
             self.assertTrue(keys)
             self.assertIsNone(cli.project_keys(test + ['--results-directory', 'shared']))
+        nested = project / 'nested'
+        nested.mkdir()
+        with chdir(nested):
+            labels = []
+            self.assertEqual(cli.project_keys(['python', 'hidden.py'], label=labels.append), keys)
+            self.assertEqual(labels, ['src'])
+            labels.clear()
+            self.assertEqual(cli.project_keys(['wsl', '--exec', 'bash', 'hidden.sh'], label=labels.append), keys)
+            self.assertEqual(labels, [])
         with chdir(worktree):
             self.assertEqual(cli.project_keys(['go', 'test', '.']), keys)
         with chdir(copy):
@@ -1070,7 +1079,8 @@ class Admission(unittest.TestCase):
         script = folder / 'probe.mjs'
         script.write_text('const turn = process.env.AGENT_GUARD_TURN')
         args = ['node', str(script)]
-        first = self.ticket(None, 'build')
+        first = g.Ticket('build', path=self.db, command=cli.command_label(args))
+        first.source = '范围未知'
         first.activity = cli.identify(args).activity
         self.assertEqual(first.activity, 'interactive')
         script.write_text('console.log("WAIT")')
@@ -1126,6 +1136,9 @@ class Admission(unittest.TestCase):
             code = cli.guard_mygo.supervise(child, first, folder, acquire, quiet=cli.guard_watch.quiet_wait(1))
         self.assertEqual(code, 7)
         self.assertEqual(g.status(self.db)['tasks'], [])
+        with g.transaction(self.db) as state:
+            self.assertEqual([(row['project'], row['command']) for row in state['unknownTasks']],
+                             [('项目未核实', 'node <脚本>.js')] * 2)
 
     def test_dev_build_releases_and_requeues_every_round(self):
         from subprocess import TimeoutExpired
@@ -2012,6 +2025,9 @@ class Admission(unittest.TestCase):
         with g.transaction(self.db) as state:
             self.assertEqual(g.recognition_summary(state.get('recognitionDays'), date.today()),
                              {'total': 6, 'local': 1, 'ai': 2, 'unknown': 3})
+            self.assertEqual([row['reason'] for row in state['unknownTasks']],
+                             ['脚本线索不足以核实执行范围', 'WSL 或其包装入口的执行范围未核实',
+                              '用途建议不足以核实执行范围'])
 
     def test_recognition_counts_service_handoff_and_dead_admitted_transaction_once(self):
         service = self.ticket('service', 'build')
@@ -2035,6 +2051,99 @@ class Admission(unittest.TestCase):
         with g.transaction(self.db) as state:
             self.assertEqual(g.recognition_summary(state.get('recognitionDays'), date.today()),
                              {'total': 2, 'local': 2, 'ai': 0, 'unknown': 0})
+
+    def test_unknown_history_keeps_last_100_by_return_order_without_day_limit(self):
+        state = {}
+        times = list(range(946684900, 946684799, -1))
+        for at in times:
+            g._record_recognition(state, dict(kind='build', source='范围未知', admittedAt=at))
+        self.assertEqual([row['at'] for row in state['unknownTasks']], times[::-1][:100])
+
+    def test_unknown_history_records_admission_utc_once_on_close_or_reap(self):
+        from datetime import UTC, datetime
+
+        with g.transaction(self.db) as state:
+            state['unknownTasks'] = {'bad': ['legacy']}
+        first = g.Ticket('build', path=self.db, project=['verified-key'], project_name='demo',
+                         command=cli.command_label(['python', 'hidden.py', '--key=opaque']))
+        first.source = '范围未知'
+        self.assertTrue(first.poll())
+        with patch('agent_guard.time.time', return_value=1767225600.875):
+            self.assertEqual(self.advance(first, 15), 15)
+        # 只模拟放行时间，不改变归还时用于 14 天计数的本机日期。
+        first.close()
+        first.close()
+        with patch('agent_guard.time.time', return_value=1767225601.25):
+            recovered = g.Ticket('build', path=self.db)
+            recovered.source = '范围未知'
+            self.assertFalse(recovered.poll())
+        with g.transaction(self.db) as state:
+            state['queue'].append(dict(id='legacy', kind='build', running=True, owners=[[999999, 1]],
+                                       source='范围未知', runAt=1767225602))
+        with patch('agent_guard.identity', return_value=None):
+            with g.transaction(self.db):
+                pass
+            recovered.close()
+        with g.transaction(self.db) as state:
+            newest, oldest = state['unknownTasks']
+            self.assertEqual(newest['at'], 1767225601)
+            self.assertEqual(newest['project'], '项目未核实')
+            self.assertEqual(oldest, {'project': 'demo', 'at': 1767225600, 'command': 'python <脚本>.py',
+                                      'reason': '本地规则无法核实执行范围，且无安全复核线索', 'ai': '无安全线索，未调用'})
+            self.assertEqual(datetime.fromtimestamp(oldest['at'], UTC).isoformat(), '2026-01-01T00:00:00+00:00')
+            self.assertEqual(g.recognition_summary(state['recognitionDays'])['unknown'], 3)
+        self.assertNotIn('unknownTasks', g.status(self.db))
+        with (patch('guard_argus.latest', return_value={'availableGiB': 18}),
+              patch('guard_panel.avd_status', return_value=None)):
+            self.assertNotIn('unknownTasks', g.status(self.db, panel=True))
+
+    def test_unknown_records_reject_bad_rows_and_command_labels_exclude_inputs(self):
+        row = {'project': 'demo', 'at': 1767225600, 'command': 'python <脚本>.py',
+               'reason': '脚本线索不足以核实执行范围', 'ai': '识别超时'}
+        bad = [None, [], {}, dict(row, extra='meta'), dict(row, at=True), dict(row, at='1767225600'),
+               dict(row, at=1.0), dict(row, at=253402300800), dict(row, project='test@example.invalid'),
+               dict(row, project='C:/repo'), dict(row, project='Abc123Def456Ghi789Jkl012'),
+               dict(row, project=['demo']), dict(row, command='python hidden.py'), dict(row, command={}),
+               dict(row, reason=['范围未知']), dict(row, ai='exception: private'), dict(row, ai=[])]
+        self.assertEqual(g.unknown_records(bad + [row] * 101), [row] * 100)
+        self.assertIsNot(g.unknown_records([row])[0], row)
+        self.assertEqual(g.unknown_records({'rows': [row]}), [])
+        for argv, label in [(['python', 'C:/private/hidden.py', '--secret=not-for-storage'], 'python <脚本>.py'),
+                            (['python', '-B', '-X', 'utf8', '-u', 'hidden.py'], 'python <脚本>.py'),
+                            (['npm', 'run', 'internal-task', 'https://example.invalid/x'], 'npm run'),
+                            (['wsl', '--exec', 'bash', 'hidden.sh'], 'wsl'),
+                            (['not-a-tool@example.invalid.exe', 'Abc123Def456Ghi789Jkl012'], '命令未识别')]:
+            self.assertEqual(cli.command_label(argv), label)
+
+    def test_unknown_history_keeps_only_fixed_review_statuses(self):
+        evidence = cli.scope.Scope('heavy', 'command', '脚本用途待核实', 'stamp', ('node', 'archive', 'zip'))
+        for index, (reply, status) in enumerate([({'candidate': 'package'}, '仅建议用途：打包'),
+                                               ('disabled', '未启用或配置未核实，未调用模型'),
+                                               (None, '识别超时')]):
+            with self.subTest(status=status), patch('guard_scope.threading.Thread') as thread, \
+                    patch('guard_scope.time.monotonic', lambda: self.t):
+                self.db = self.db.with_name(f'review-{index}.db')
+                self.t = 0
+                item = self.ticket('demo', 'build')
+                item.source = evidence.source
+                item.review = cli.scope.Review(evidence, lambda: True, lambda *_: reply)
+                self.assertTrue(item.poll())
+                if reply is not None:
+                    thread.call_args.kwargs['target']()
+                self.assertEqual(self.advance(item, 15), 15)
+                item.close()
+                with g.transaction(self.db) as state:
+                    row, = state['unknownTasks']
+                    self.assertEqual(row['ai'], status)
+                    self.assertIn('执行范围', row['reason'])
+        with patch('guard_scope.threading.Thread') as thread:
+            item = self.review_ticket(lambda *_: self.fail('无复核条件时不得调用'))
+            self.assertFalse(item.poll())
+            item.close()
+            thread.assert_not_called()
+        with g.transaction(self.db) as state:
+            self.assertEqual(state['unknownTasks'][0]['ai'], '等待复核条件，未调用')
+
 
 class InterpreterEvidence(unittest.TestCase):
     def setUp(self):

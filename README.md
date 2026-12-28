@@ -206,6 +206,8 @@ For a simple Python wrapper that assigns a constant command list or tuple and pa
 
 **Task recognition** counts an admitted command once when its slot is released. The queue keeps anonymous daily counts for the last 14 local calendar days: scope verified by local rules, scope verified locally with model assistance, or unknown. Overall coverage is the first two counts divided by all samples. A purpose hint alone is unknown. Project identity, permission to overlap and exit status do not determine scope. Exclude cancellations before admission, VM startups and legacy requests without a source. Model call logs are not backfilled.
 
+**Unknown tasks** retain the last 100 entries in slot release order, independently of the 14-day totals. Each entry contains admission time, a validated short project name when available, a fixed tool and action label, a scope reason and a model review status. Script names, raw arguments, full paths and model replies are excluded. Records stay in the originating machine’s queue database for on-demand access by its recognition panel. Neither `status` nor `status --panel` exposes this history. Previous totals cannot be converted into individual records.
+
 When the first task is waiting for memory and no task is running, a custom type check can also trigger a review if it is first in line for a solo run. Only known tool and option names are sent. Script names, configuration names and paths stay local. The scheduler rechecks the queue head, load and local evidence on reply. A verified task can start without waiting for the reply.
 
 **Nothing is admitted while the queue database is unavailable; do not clear it by hand.**
