@@ -92,7 +92,7 @@ The table assumes the install directory is on `PATH`. Otherwise, replace `agent-
 | Medium task | `agent-guard run --medium -- program args…` | Verified partial tests, incremental builds |
 | Long-running dev server | `agent-guard run --service -- program args…` | Up to 15 seconds for built-in servers. Custom listeners wait for readiness and low load. |
 | Specific project | `agent-guard run --project absolute\dir [--medium\|--service] -- program args…` | Runs in the actual project directory |
-| Ask for or answer parallelism | `agent-guard pair ask\|allow\|deny waitingRef runningRef` | Only for the two tasks named this time; see [Agent integration](#agent-integration) |
+| Request or answer parallelism | `agent-guard pair ask\|allow\|deny waitingRef runningRef…` | Only for this exact group; see [Agent integration](#agent-integration) |
 
 Pass the executable and its arguments directly, not a whole shell line. Scripts inside a project need an explicit path, such as `.\gradlew.bat`.
 
@@ -112,6 +112,7 @@ Outside a repository, `pytest` or `python -m pytest` with one absolute local `.p
 | Recover | CPU ≤ 60% and memory at or above the applicable start threshold for 30 consecutive seconds. If disk protection was triggered, the busiest disk must also be ≤ 80%. |
 | Alternative for the first slot | If no task is running and the queue head has waited at least 5 minutes, its last 40 seconds must include 30 seconds at CPU ≤ 60%, including the last 10 uninterrupted. Throughout: CPU < 70%, memory at or above the applicable start threshold, busiest disk ≤ 80%, no missing samples. This never opens a second slot. |
 | Open a second slot | 15-second CPU ≤ 45%, busiest disk ≤ 60%, available memory ≥ 18 GiB (14 GiB for two verified light tests or checks) for 30 consecutive seconds; only one heavy plus one medium, or two medium, in different projects and with approval for this run |
+| Open slots 3 and 4 | At least 18 and 20 GiB free respectively. The same CPU and disk limits must hold for a fresh 15 seconds after each start. At most one heavy task; all others must be historically light medium tests or checks. Each addition needs approval for the whole group. |
 
 - **What is protected**: only newly started tasks; existing load is never ended. System suspend or interrupted sampling does not count toward the stability time.
 - **Heavy and medium tasks** normally hold their slot until exit. Built-in servers such as `python -m http.server` hold a startup slot for up to 15 seconds.
@@ -122,7 +123,7 @@ Outside a repository, `pytest` or `python -m pytest` with one absolute local `.p
 - For **MyGo desktop development**, run `agent-guard run -- go tool mygo dev -background` (or omit `-background`). With a supported local MyGo tool in the Go workspace, the first build holds a slot. Watching between builds uses no slot. Saving or requesting a restart queues another build, even after a failed build. Each build runs alone. A temporary Go overlay leaves project sources intact. If Go lacks overlay support, an existing overlay is in use, or the build loop cannot be verified, the slot stays occupied until exit. Restart previously launched sessions to use this behavior.
 - **One task while the head waits for memory.** This applies to a service, emulator or VM startup below 14 GiB, or an ordinary job with a known project waiting for its budget. After 30 seconds alone at the front, the earliest verified medium check, test or compilation that fits may run alone. Ordinary admission must be clear, with at least 8 GiB available, CPU at most 60% and the busiest disk at most 80%. Preserve same-project order. The head keeps its place and gets another 30 seconds after each run. Stop lending the slot when the budget is met.
 - **One turn for a short task.** With no job running and an ordinary head ready for its first 30 seconds at the front, the first medium test or check with low historical load can run alone ahead of consecutive verified heavy tasks in other projects. CPU must be at most 60%, the busiest disk at most 80%, and at least 8 GiB must remain after subtracting the task’s historical peak. Another low-load task, an unknown scope or project, a startup, development build or paired request stops the search. Each skipped task yields only once across both slots. A task filling in for a waiting startup also needs 8 GiB left after its peak when sufficient memory samples exist.
-- **Limited yield for the second slot.** If several consecutive, verified heavy tasks cannot run alongside the active task due to a category or project conflict, the first eligible medium task behind them can go first. Each skipped task keeps its place and yields at most once across both slots. Only a job that actually starts consumes that turn. Tasks with unknown scope or ownership, service and VM startups, and other medium tasks cannot be skipped.
+- **Yield on conflict.** When consecutive verified medium or heavy jobs conflict with running jobs by project or category, the first eligible independent medium job behind them may start first. Preserve project order. Never skip an unknown job, a pending or answered request, a previous yield, a service or VM startup, or a development build. Waiting for resources or approval alone does not justify a skip. Each skipped job keeps its place and yields once across this rule and historical priority, counted only at admission.
 - **Re-check before launch**: the CLI verifies the launching process, working directory, Git branch and HEAD, executable, project identity and any task definitions used for classification. If any changed while queued, the task is refused and not retried automatically.
 - **Queue contention**: before admission, the CLI retries the same request on a busy or locked database up to twice in a row, 2 seconds apart. It never replays a launched command.
 - **Process and tool limits**: managed process trees get a Windows CPU rate limit (40000 ÷ logical processors, capped at 100%). Direct calls to Go, Cargo, Gradle, CMake and Ninja are limited to 4 ways; Vitest and Jest to 2 workers. When they are called indirectly through a script, check the script's own parallelism settings separately.
@@ -149,16 +150,16 @@ Hook configuration fields differ between clients; point the command to `node <re
 | DSH guard | Load [dsh.mjs](dsh.mjs) from the repo root. |
 | Agent skill | [skill/SKILL.md](skill/SKILL.md) explains how an Agent should pick an entry point, wait, and ask for parallelism. |
 
-### Asking for a second slot
+### Requesting parallel execution
 
-1. In the original Agent, run `agent-guard status`. An eligible waiting task only shows `pairWith` once the load conditions for a second slot have held long enough. Match it with the running task's `ref` and check both projects and tasks. Stay serial if ownership is unclear, both use the same repo, or they share outputs, ports or test data.
-2. In the original Agent, pass the two `ref`s in the order waiting item, running item and run `agent-guard pair ask waitingRef runningRef`. On success, list both tasks in the original conversation and ask the user whether to allow this parallel run.
-3. Use `pair allow` only when the user explicitly agrees for this run; use `pair deny` to refuse. No answer means no parallelism, and already-approved serial tasks still run according to the queue and yield rules. Even with approval, the [load conditions](#rules) must hold.
+1. Check `agent-guard status` from the original Agent. The waiting row shows `pairWith` for a single running task or `groupWith` for multiple running task IDs in queue order. Check every project and task. Stay serial if any ID is missing, ownership is unclear, or any tasks share a repository, output, port or test data.
+2. Run `agent-guard pair ask waitingRef runningRef…` with every running ID as a separate argument in the returned order. On success, list the whole group in the original conversation and ask the user whether to allow this overlap.
+3. Use `pair allow` only with explicit consent or `pair deny` on refusal. Keep the same references and order. A membership change invalidates the answer. No reply means serial execution, not cancellation. The [load conditions](#rules) still apply.
 
 ## Optional integrations
 
 - **[Argus](https://github.com/Ray-lea/Argus)**: `status --panel` prefers Argus's read-only channel for its readings; when Argus is not installed, the channel is busy or the version does not match, it falls back to Windows automatically. The readings are for display only and never take part in admission decisions.
-- **Herdr**: cross-session pairing needs Herdr's `hc` to provide the terminal identity (environment variable `HC_TERMINAL_ID`). Without Herdr there is no `pairWith`, and tasks run one at a time.
+- **Herdr**: cross-session pairing needs Herdr's `hc` to provide the terminal identity (environment variable `HC_TERMINAL_ID`). Without Herdr there is no `pairWith` or `groupWith`, and tasks run one at a time.
 - **agent-avd**: put agent-avd in a sibling directory of this repo and set `AGENT_GUARD_AVD` to the device name; only then does `status --panel` include that emulator's screen occupancy and boot queue. Nothing is read when it is not set.
 
 ## Status and data
@@ -174,7 +175,8 @@ Hook configuration fields differ between clients; point the command to `node <re
 | `state` | `running` means holding a slot, `queued` means waiting. |
 | `projectKnown` / `scope` / `waitReason` | Whether the project was identified, the basis for classification and the current reason for waiting. |
 | `displayCategory` / `aiReason` | `unknown` marks unverified scope. Admission still uses `category`. The reason describes skipped reviews, failures or accepted suggestions. |
-| `usage.samples` / `trial` | Valid sample count and estimated free memory after both jobs start. A valid estimate below 8 GiB blocks the second slot. |
+| `usage.samples` / `trial` | Valid samples and projected free memory. Less than 8 GiB blocks an additional slot. |
+| `maxTasks` / `readyTasks` | Upper bound of four / zero or one job immediately admissible, not a count of spare slots. |
 | `waitSeconds` / `runSeconds` | Seconds waited before entry / seconds run so far. |
 | `aheadSeconds` / `resourceSeconds` | Time waiting behind other tasks / time waiting at the front for resources. Older requests may omit these fields. |
 | `recovery` / `lastBreak` | When held, the queue head can report its recovery window, total qualifying seconds, consecutive seconds at the end, and the last interruption. |
@@ -195,7 +197,7 @@ Memory includes the Windows job working set plus positive growth of the same `vm
 
 History separates working directories, commands, recognized script versions and Git revisions when available. A wrapper with a fixed operation signal can have history even without a verified project. After five valid CPU observations, `peakCpuPct` reports the highest sampled share of machine capacity from one-second job CPU deltas. A low `assessment` requires sampled maxima of at most 1 GiB, 10% CPU and 60 seconds.
 
-- Subtract the candidate’s peak before a serial start. Before offering or starting a pair, also subtract the active job’s possible growth to its peak (at least zero). With complete data, `trial.remainingGiB` shows the result. With partial data, check the known costs only. Wait if the unrounded estimate falls below 8 GiB. History cannot grant approval.
+- Subtract the candidate’s peak and each active job’s remaining growth to its peak (at least zero). `trial.remainingGiB` reports the estimate; wait if the unrounded result falls below 8 GiB. The second slot uses known costs if data is incomplete. Slots 3 and 4 require valid memory peaks for every job and current readings for all running jobs. Rising load does not stop running jobs.
 - `historyFirst` marks a low-load job running alone ahead of heavy jobs. A fresh estimate is used for each decision. A failed, expired, short or incomplete observation cannot earn priority.
 
 No model service is included and no data is sent by default. With a local adapter configured, Python, Node, PowerShell and WSL commands with supported operation hints can be reviewed on entry even without a verified project. Reviews that can affect eligibility still require a queue conflict. Each request gets at most one review with a five-second timeout. Serial execution does not wait. Only fixed tool and operation names and the target count are sent. Paths, script text and project names stay local. Only a locally verified single-project check can become medium. An unverified wrapper stays heavy even if the suggested purpose is testing. Only local readiness and load checks can release a listener’s slot. The model cannot approve parallel execution.
@@ -209,7 +211,7 @@ When the first task is waiting for memory and no task is running, a custom type 
 ## Tests
 
 ```powershell
-python -m unittest test_guard test_admission   # scheduling and two slots, with a temporary queue and simulated load
+python -m unittest test_guard test_admission   # scheduling and dynamic concurrency, with a temporary queue and simulated load
 node test_hooks.mjs                            # command check and the Pi and DSH callbacks
 ```
 
@@ -224,7 +226,7 @@ python -B check_cli.py agent-guard.exe
 - **Platform**: Windows only.
 - **CPU rate limit**: applies to managed process trees only; external daemons and remote executors are not guaranteed to be limited.
 - **Panel readings**: panel readings and admission decisions come from different sources. The panel may show idle right now while admission looks at the samples taken while the task was queued.
-- **Second slot**: depends on Herdr's terminal identity check; there is no general alternative yet.
+- **Additional slots**: depend on Herdr's terminal identity check; there is no general alternative yet.
 
 ## FAQ
 
