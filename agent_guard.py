@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from datetime import date
 import uuid
 from contextlib import closing, contextmanager
 
@@ -329,8 +330,13 @@ def transaction(path, *, schedule=False, incoming=None):
         db.execute('CREATE TABLE IF NOT EXISTS guard(id INTEGER PRIMARY KEY, data TEXT NOT NULL)')
         row = db.execute('SELECT data FROM guard WHERE id=1').fetchone()
         state = json.loads(row[0]) if row else {'queue': []}
-        state['queue'] = [q for q in state['queue'] if any(
-            identity(p[0]) == p for p in q['owners'] if p)]
+        live_queue = []
+        for item in state['queue']:
+            if any(identity(owner[0]) == owner for owner in item['owners'] if owner):
+                live_queue.append(item)
+            elif item.get('running'):
+                _record_recognition(state, item)
+        state['queue'] = live_queue
         # 服务归还名额后单独记载。启动器退出或 PID 被复用时清掉旧状态。
         for key, service in list(state.get('listeners', {}).items()):
             pid = service['launcher'][0]
@@ -364,12 +370,56 @@ def category(item):
     return 'medium' if item['kind'].startswith('medium:') else 'heavy'
 
 
+RECOGNITION_BUCKETS = ('local', 'ai', 'unknown')
+AI_VERIFIED = ('模型建议，已核实单项目检查', '模型建议，已核实构建入口')
+
+
 def known_scope(item):
     if item.get('kind') == 'wsl':
         return False
-    # 老申请没有范围证据；既不授予第二名额，也不把它算作可让行的已知重任务。
-    return item.get('source') in ('命令范围', '指定包检查', '单项目类型检查', '完整构建或打包', '单步局部测试',
-                                   '模型建议，已核实单项目检查', '模型建议，已核实构建入口')
+    # 统计与调度沿用同一份范围依据；用途建议本身不代表核实了工作量。
+    return item.get('source') in ('命令范围', '指定包检查', '单项目类型检查', '完整构建或打包', '单步局部测试', *AI_VERIFIED)
+
+
+def _clean_recognition_days(days, today):
+    kept = {}
+    if not isinstance(days, dict):
+        return kept
+    for key, counts in days.items():
+        if not isinstance(key, str) or not isinstance(counts, dict):
+            continue
+        try:
+            day = date.fromisoformat(key)
+        except ValueError:
+            continue
+        if day.isoformat() != key or not 0 <= (today - day).days < 14:
+            continue
+        # 不把损坏的部分计数当成有效样本，也不沿用未知字段。
+        if all(type(counts.get(k)) is int and 0 <= counts[k] < 2**40 for k in RECOGNITION_BUCKETS):
+            kept[key] = {k: counts[k] for k in RECOGNITION_BUCKETS}
+    return kept
+
+
+def recognition_summary(days, today=None):
+    """近 14 个本机日历日的范围统计；today 是本机日期。"""
+    valid = _clean_recognition_days(days, today or date.today())
+    counts = {k: sum(row[k] for row in valid.values()) for k in RECOGNITION_BUCKETS}
+    return dict(total=sum(counts.values()), **counts)
+
+
+def _record_recognition(state, item):
+    # 只在移除已放行申请的同一事务计一次，轮询、未放行取消和重复关闭都不计。
+    source = item.get('source')
+    if not isinstance(source, str) or not source or item.get('kind') in EXCLUSIVE:
+        return
+    bucket = 'unknown'
+    if known_scope(item):
+        bucket = 'ai' if source in AI_VERIFIED else 'local'
+    today = date.today()
+    days = _clean_recognition_days(state.get('recognitionDays'), today)
+    counts = days.setdefault(today.isoformat(), dict.fromkeys(RECOGNITION_BUCKETS, 0))
+    counts[bucket] += 1
+    state['recognitionDays'] = days
 
 def conflict(active, item):
     if active.get('historyFirst'):
@@ -861,15 +911,17 @@ class Ticket:
 
     def close(self, *, listening=False):
         with transaction(self.path) as state:
+            item = next((q for q in state['queue'] if q['id'] == self.id), None)
             if listening:
                 # 归还和转为监听必须原子完成，且不能让旧申请或模型结果代替启动器交接。
-                item = next((q for q in state['queue'] if q['id'] == self.id), None)
                 if (not item or not item['running'] or item.get('activity') != 'dev'
                         or item['owners'][0] != identity(os.getpid())):
                     return
                 state.setdefault('listeners', {})[self.id] = dict(owner=item['owner'], launcher=item['owners'][0], busy=False)
             else:
                 state.get('listeners', {}).pop(self.id, None)
+            if item and item.get('running'):
+                _record_recognition(state, item)
             state['queue'] = [q for q in state['queue'] if q['id'] != self.id]
             head = head_waiter(state)
             if head and head['frontAt'] is None:

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import chdir
+from datetime import date
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -1975,6 +1976,65 @@ class Admission(unittest.TestCase):
             self.assertEqual(ticket.call_args.kwargs['activity'], 'test')
             ticket.return_value.close.assert_called_once()
 
+    def test_recognition_summary_ignores_expired_future_and_malformed_days(self):
+        today = date(2026, 1, 15)
+        days = {
+            today.isoformat(): {'local': 2, 'ai': 3, 'unknown': 4},
+            '2026-01-02': {'local': 1, 'ai': 0, 'unknown': 0},
+            '2026-01-01': {'local': 9, 'ai': 0, 'unknown': 0},
+            '2025-12-31': {'local': 99, 'ai': 99, 'unknown': 99},
+            '2026-01-16': {'local': 99, 'ai': 99, 'unknown': 99},
+            'bad-date': {'local': 99},
+            '2026-01-14': {'local': True, 'ai': 'bad', 'unknown': -1},
+        }
+        self.assertEqual(g.recognition_summary(days, today),
+                         {'total': 10, 'local': 3, 'ai': 3, 'unknown': 4})
+
+    def test_recognition_counts_only_returned_admitted_commands(self):
+        local = self.start('medium:go')
+        self.assertFalse(local.poll())
+        self.assertEqual(g.status(self.db)['tasks'][0]['state'], 'running')
+        local.close()
+        local.close()
+        for kind, source in [('build', '模型建议，已核实单项目检查'), ('build', '模型建议，已核实构建入口'),
+                             ('build', '模型建议，范围未核实'), ('wsl', '命令范围'), ('build', '脚本用途待核实'),
+                             ('avd', '命令范围'), ('virtualbox', '命令范围'), ('build', None)]:
+            ticket = self.ticket('B', kind)
+            ticket.source = source
+            self.assertFalse(ticket.poll())
+            ticket.close()
+
+        self.free = 7
+        cancelled = self.ticket('G')
+        self.assertTrue(cancelled.poll())
+        cancelled.close()
+
+        with g.transaction(self.db) as state:
+            self.assertEqual(g.recognition_summary(state.get('recognitionDays'), date.today()),
+                             {'total': 6, 'local': 1, 'ai': 2, 'unknown': 3})
+
+    def test_recognition_counts_service_handoff_and_dead_admitted_transaction_once(self):
+        service = self.ticket('service', 'build')
+        service.service = True
+        service.activity = 'dev'
+        self.assertTrue(service.poll())
+        self.assertEqual(self.advance(service, 15), 15)
+        service.close(listening=True)
+        service.close()
+
+        dead = dict(id='dead', kind='build', owner='pid:dead', owners=[[999999, 1]],
+                    running=True, source='命令范围')
+        with g.transaction(self.db) as state:
+            state['queue'] = [dead]
+        with patch('agent_guard.identity', return_value=None):
+            with g.transaction(self.db):
+                pass
+            with g.transaction(self.db):
+                pass
+
+        with g.transaction(self.db) as state:
+            self.assertEqual(g.recognition_summary(state.get('recognitionDays'), date.today()),
+                             {'total': 2, 'local': 2, 'ai': 0, 'unknown': 0})
 
 class InterpreterEvidence(unittest.TestCase):
     def setUp(self):
