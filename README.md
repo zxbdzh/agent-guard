@@ -102,6 +102,8 @@ For commands like `npm run check`, the CLI inspects `package.json` and the targe
 
 Outside a repository, `pytest` or `python -m pytest` with one absolute local `.py` file and no extra arguments can use the target Git repository for conflict checks. Links, multiple targets and ambiguous launch settings do not qualify.
 
+From a Git project directory, direct `tsc --noEmit --project <absolute path outside the repository>` (or `-p`) can use a local `tsconfig*.json` with one optional in-project base. The temporary config must specify `files` or `include`. Inputs, path mappings and type roots must stay under the working directory. The guard checks fixed glob prefixes without scanning the tree. Only a statically verifiable subset of strict JSON qualifies. Incremental writes, output settings, project references and extra flags keep the job serial. The guard rechecks both configs before launch. Parallel execution still requires consent.
+
 ## Rules
 
 | Situation | Condition |

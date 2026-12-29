@@ -27,6 +27,7 @@ class Scope(NamedTuple):
     readiness: str = ''
     wrapped: tuple = ()
     plugin: str = ''
+    checked_config: str = ''
 
 
 def _unique(pairs):
@@ -192,6 +193,114 @@ def _read_script(name):
 
 def _non_json_constant(value):
     raise ValueError('清单包含非 JSON 常量')
+
+
+def _ts_input(value, directory, *, pattern=False):
+    # 只检查固定目录前缀，不展开通配符或遍历源码树。配置变量和上级跳转不作猜测。
+    if (not isinstance(value, str) or not value or '$' in value or '..' in Path(value).parts
+            or (Path(value).anchor and not Path(value).is_absolute())):
+        raise ValueError('类型检查路径不明确')
+    prefix, star, suffix = value.replace('\\', '/').partition('*')
+    if star and (not pattern or not prefix.endswith('/') or not re.fullmatch(r'(?:\*/\*)?[\w.-]*', suffix)):
+        raise ValueError('不支持的匹配模式')
+    path = _local_path(str(directory / Path(prefix)))
+    here = Path.cwd()
+    if not path.is_relative_to(here):
+        raise ValueError('配置目标跨出工作目录')
+    current = here
+    for part in path.relative_to(here).parts:
+        current /= part
+        info = current.lstat()
+        if (part.lower() == '.git' or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)
+                or (stat.S_ISDIR(info.st_mode) and (current / '.git').exists())):
+            raise ValueError('目标是链接或嵌套仓库')
+    if star and not path.is_dir():
+        raise ValueError('通配符前缀不是目录')
+    return path
+
+
+def _ts_config(path):
+    content, stamp = _read_script(str(path))
+    obj = json.loads(content, object_pairs_hook=_unique, parse_constant=_non_json_constant)
+    if not isinstance(obj, dict) or set(obj) - {'extends', 'include', 'files', 'exclude', 'compilerOptions'}:
+        raise ValueError('不支持的项目配置')
+    if not isinstance(obj.get('compilerOptions', {}), dict):
+        raise ValueError('编译选项不明确')
+    return obj, stamp
+
+
+def _external_ts_check(args, base):
+    # 只接受直接 tsc 的单配置只读调用。额外参数可能写缓存、输出诊断文件或切换项目。
+    if len(args) != 3:
+        return base
+    if args[0].lower() == '--noemit':
+        flag, name = args[1:]
+    elif args[-1].lower() == '--noemit':
+        flag, name = args[:2]
+    else:
+        return base
+    config = Path(name)
+    if (flag.lower() not in ('-p', '--project') or not config.is_absolute()
+            or config.is_relative_to(Path.cwd()) or not re.fullmatch(r'tsconfig(?:[.-][\w.-]+)?\.json', config.name, re.I)):
+        return base
+    try:
+        here = Path.cwd()
+        root = next((p for p in (here, *here.parents) if (p / '.git').exists()), None)
+        if not root or config.is_relative_to(root):
+            return base
+        child, stamp = _ts_config(config)
+        parent, parent_stamp, directory = {}, None, config.parent
+        if 'extends' in child:
+            inherited = _ts_input(child['extends'], config.parent)
+            if inherited.suffix.lower() != '.json':
+                return base
+            parent, parent_stamp = _ts_config(inherited)
+            if 'extends' in parent:
+                return base
+            directory = inherited.parent
+        if not (child.get('include') or child.get('files')):
+            return base
+        # 每个字段独立覆盖，相对路径按声明它的配置解析。父配置仍可能额外引入 files。
+        for field in ('files', 'include', 'exclude'):
+            paths = child.get(field, parent.get(field, []))
+            if not isinstance(paths, list) or len(paths) > 128:
+                return base
+            for value in paths:
+                _ts_input(value, config.parent if field in child else directory, pattern=field != 'files')
+        overrides = child.get('compilerOptions', {})
+        options = {**parent.get('compilerOptions', {}), **overrides}
+        # --noEmit 仍可能产生 .tsbuildinfo。仅接受可静态核对的选项，不运行项目工具。
+        allowed = {'noEmit', 'incremental', 'composite', 'target', 'module', 'moduleResolution', 'jsx',
+                   'strict', 'skipLibCheck', 'allowJs', 'checkJs', 'esModuleInterop', 'resolveJsonModule',
+                   'isolatedModules', 'lib', 'types', 'typeRoots', 'paths', 'plugins'}
+        if (set(options) - allowed or 'plugins' in overrides or options.get('noEmit', True) is not True
+                or any(options.get(k, False) is not False for k in ('incremental', 'composite'))):
+            return base
+        types = options.get('types', [])
+        aliases = options.get('paths', {})
+        # tsc 不加载编辑器插件，仅允许项目原有的简单包名，不接受路径或插件参数。
+        plugins = options.get('plugins', [])
+        package = r'(?:@[\w-]+/)?[\w-]+'
+        if (not isinstance(plugins, list)
+                or any(not isinstance(p, dict) or set(p) != {'name'} or not isinstance(p['name'], str)
+                       or not re.fullmatch(package, p['name']) for p in plugins)):
+            return base
+        if (not isinstance(types, list) or not isinstance(aliases, dict) or len(aliases) > 64
+                or any(not isinstance(t, str) or not re.fullmatch(package, t) for t in types)):
+            return base
+        remaining = 128
+        for key, paths in [('typeRoots', options.get('typeRoots', [])), *(('paths', v) for v in aliases.values())]:
+            if not isinstance(paths, list) or len(paths) > remaining:
+                return base
+            remaining -= len(paths)
+            for value in paths:
+                _ts_input(value, config.parent if key in overrides else directory, pattern=key == 'paths')
+        # 现有启动前复核会重读两份文件。队列只保存摘要，不保存路径或配置原文。
+        return base._replace(source='单项目类型检查', definition=digest([base.definition, stamp, parent_stamp]),
+                             checked_config=name)
+    except (OSError, ValueError, RuntimeError, OverflowError):
+        return base
 
 
 def plugin_check(argv):
@@ -693,6 +802,8 @@ def inspect(argv, category, activity):
     if category == 'medium' and tool in ('go', 'cargo') and activity == 'command':
         source = '指定包检查'
     base = Scope(category, activity, source, digest(argv))
+    if category == 'medium' and activity == 'check' and Path(argv[0]).name.lower() in ('tsc', 'tsc.cmd', 'tsc.exe'):
+        return _external_ts_check(args, base)
     if tool in ('bash', 'sh') and category == 'heavy':
         return shell_scope(args, base)
     if tool == 'wsl':

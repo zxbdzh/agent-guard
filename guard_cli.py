@@ -576,10 +576,15 @@ def project_keys(argv, evidence=None, *, label=None):
         if Path(argv[0]).suffix.lower() != '.exe':
             return None
     for arg in argv[1:]:
+        if evidence and evidence.checked_config and arg == evidence.checked_config:
+            continue  # 只跳过已核实的只读配置，工具入口和其他参数仍按原规则校验。
         value = arg.split('=', 1)[-1] if arg.startswith('-') else arg
         if re.match(r'(?i)^(?:[-/]p:|--property:|--output(?:=|$)|--(?:outdir|artifacts-path|results-directory|test-data|port)(?:=|$)|-o$|@)', arg):
             return None
         path = Path(value)
+        # 外部配置若被拒绝，不能再通过指向仓库内的链接取得同一项目身份。
+        if path.is_absolute() and not path.is_relative_to(top) and Path(argv[0]).stem.lower() == 'tsc':
+            return None
         if path.is_absolute() or '..' in path.parts or '/' in value or '\\' in value:
             if not path.resolve().is_relative_to(top):
                 return None

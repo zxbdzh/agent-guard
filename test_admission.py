@@ -816,6 +816,125 @@ class Admission(unittest.TestCase):
             self.assertTrue(set(keys).intersection(other))
             self.assertIsNone(cli.project_keys(['node', '--test', '../src/smoke.test.js']))
 
+    def test_external_tsconfig_uses_owning_repo_and_rechecks_both_files(self):
+        import subprocess
+        root = self.db.parent
+        repo, temp = root / 'project', root / 'scratch'
+        subprocess.run([cli.resolve('git'), 'init', '-q', str(repo)], check=True, timeout=10)
+        temp.mkdir()
+        src = repo / 'src'
+        src.mkdir()
+        (src / 'one.ts').write_text('export {}')
+        (repo / 'types').mkdir()
+        base, config = repo / 'tsconfig.json', temp / 'tsconfig.check.json'
+        base.write_text(json.dumps({'compilerOptions': {'incremental': True, 'paths': {'@/*': ['./src/*']}}}))
+        options = {'noEmit': True, 'incremental': False, 'types': ['node'],
+                   'paths': {'@/*': [src.as_posix() + '/*']}, 'typeRoots': [str(repo / 'types')]}
+        data = {'extends': base.as_posix(), 'compilerOptions': options,
+                'include': [str(src / 'one.ts'), src.as_posix() + '/**/*.d.ts']}
+        config.write_text(json.dumps(data))
+        with chdir(repo):
+            keys = cli.project_keys(['tsc', '--noEmit'])
+            self.assertTrue(keys)
+            for cmd in (['node_modules/.bin/tsc.cmd', '--noEmit', '--project', config.as_posix()],
+                        ['tsc', '-p', str(config), '--noEmit']):
+                first = cli.identify(cmd, True)
+                self.assertEqual((first.category, first.activity), ('medium', 'check'))
+                self.assertEqual(cli.project_keys(cmd, first), keys)
+            active = self.start()
+            check = self.ticket('B', 'medium:build')
+            check.activity, check.source = first.activity, first.source
+            check.project = cli.project_keys(cmd, first)
+            self.assertIsNone(self.advance(check, 55))
+            row = g.status(self.db)['tasks'][1]
+            self.assertEqual(row['pairWith'], active.id)
+            self.assertIn('未确认', row['waitReason'])
+            self.assertFalse(check.admitted)
+            active.close()
+            self.assertFalse(check.poll())
+            same = self.ticket('C')
+            same.project = keys
+            self.assertIn('同一项目', same.poll())
+            # 即使修改后仍属同仓，排队前采集的两份配置也不能继续沿用。
+            base.write_text('{}')
+            second = cli.identify(cmd, True)
+            self.assertNotEqual(first.definition, second.definition)
+            config.write_text(json.dumps({**data, 'include': [str(src / 'one.ts')]}))
+            self.assertNotEqual(second.definition, cli.identify(cmd, True).definition)
+            self.assertIsNone(cli.project_keys(cmd))  # 无核验证据时不能忽略仓库外的路径。
+
+    def test_external_tsconfig_rejects_writes_ambiguous_inputs_and_cross_repo_paths(self):
+        root = self.db.parent
+        repo, other = root / 'app', root / 'sibling'
+        for p in (repo, other, repo / 'nested'):
+            (p / '.git').mkdir(parents=True)
+            (p / 'index.ts').write_text('export {}')
+        config, base = root / 'tsconfig.temp.json', repo / 'tsconfig.json'
+        base.write_text('{}')
+        data = {'extends': str(base), 'files': [str(repo / 'index.ts')]}
+        cmd = ['tsc', '--noEmit', '-p', str(config)]
+        def check(argv):
+            return cli.project_keys(argv, cli.identify(argv, True))
+        with chdir(repo), patch('guard_cli.repository_keys', return_value=['app']):
+            config.write_text(json.dumps(data))
+            self.assertEqual(check(cmd), ['app'])
+            for args in (['--incremental'], ['--watch'], ['--noEmit', 'false'], ['-b'], ['--outDir', 'out'],
+                         ['--generateTrace', 'trace'], ['--project', str(base)], ['--build']):
+                self.assertIsNone(check(cmd + args), args)
+            self.assertIsNone(check(['vue-tsc', *cmd[1:]]))
+            self.assertIsNone(check(['node', *cmd[1:]]))
+            self.assertIsNone(check([str(other / 'tsc.cmd'), *cmd[1:]]))
+            with patch.dict(os.environ, GIT_WORK_TREE=str(repo)):
+                self.assertIsNone(check(cmd))
+            for patch_data in ({'extends': str(other / 'tsconfig.json')}, {'references': [{'path': str(other)}]},
+                               {'include': [other.as_posix() + '/**/*.ts']}, {'include': ['src/**/*.ts']},
+                               {'files': [str(repo / 'nested' / 'index.ts')]}, {'files': [str(other / 'index.ts')]},
+                               {'files': []}, {'include': [False]}, {'extends': [str(base)]},
+                               {'include': [str(repo / 'src' / '..' / 'index.ts')]}):
+                config.write_text(json.dumps({**data, **patch_data}))
+                self.assertIsNone(check(cmd), patch_data)
+            for options in ({'incremental': True}, {'composite': True}, {'outDir': 'out'}, {'noEmit': False},
+                            {'tsBuildInfoFile': 'cache'}, {'generateCpuProfile': 'profile'}, {'baseUrl': str(other)},
+                            {'paths': {'@/*': [other.as_posix() + '/*']}}, {'typeRoots': [str(other)]},
+                            {'types': ['../other']}, {'plugins': [{'name': str(other)}]}):
+                config.write_text(json.dumps({**data, 'compilerOptions': options}))
+                self.assertIsNone(check(cmd), options)
+            config.write_text(json.dumps(data))
+            for inherited in ({'compilerOptions': {'incremental': True}}, {'include': [str(other / 'index.ts')]},
+                              {'extends': str(config)}, {'references': []}):
+                base.write_text(json.dumps(inherited))
+                self.assertIsNone(check(cmd), inherited)
+            base.write_text('{}')
+            for raw in ('{', '[]', '{"files": [], "files": []}', ' ' * 131073 + json.dumps(data)):
+                config.write_text(raw)
+                self.assertIsNone(check(cmd))
+            config.write_text(json.dumps(data))
+            # 即使外部文件通过链接解析回仓库，未核验的配置也不能取得项目身份。
+            resolve = Path.resolve
+            with patch.object(Path, 'resolve', lambda p, *a, **k: base if p == config else resolve(p, *a, **k)):
+                self.assertIsNone(check([*cmd, '--incremental']))
+            (root / 'second.json').hardlink_to(config)
+            self.assertIsNone(check(cmd))
+
+    def test_external_tsconfig_changed_during_wait_cannot_launch(self):
+        root = self.db.parent
+        repo = root / 'app'
+        (repo / '.git').mkdir(parents=True)
+        (repo / 'index.ts').write_text('export {}')
+        config = root / 'tsconfig.temp.json'
+        config.write_text(json.dumps({'files': [str(repo / 'index.ts')]}))
+        def wait(ticket, parent):
+            self.assertEqual(ticket.project, ['app'])
+            config.write_text(json.dumps({'files': [str(repo / 'index.ts')], 'compilerOptions': {'strict': True}}))
+        with (chdir(repo), patch('guard_cli.repository_keys', return_value=['app']),
+              patch('guard_cli.inherited_slot', return_value=False), patch('guard_cli.caller', return_value=self.sender),
+              patch('guard_cli.requester', return_value=None), patch('guard_cli.resolve', return_value=sys.executable),
+              patch('guard_cli.workspace', return_value=(repo.stat(), None)), patch.object(g.Ticket, 'close'),
+              patch('guard_cli.wait_for_turn', side_effect=wait), patch('guard_cli.subprocess.Popen') as spawn,
+              self.assertRaisesRegex(ValueError, '任务定义')):
+            cli.run(['tsc', '--noEmit', '-p', str(config)], medium=True)
+        spawn.assert_not_called()
+
     def test_single_test_file_from_generic_directory_uses_the_target_repo(self):
         import subprocess
         from types import SimpleNamespace
