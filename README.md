@@ -204,9 +204,15 @@ No model service is included and no data is sent by default. With a local adapte
 
 For a simple Python wrapper that assigns a constant command list or tuple and passes it to `subprocess`, the guard extracts only a supported tool and operation. It skips model review if the only clue is a generic subprocess call.
 
+- A direct `herdr-app check <plugin-directory>` qualifies as a medium plugin check only for one local plugin with a valid JSON object in `mod.json` and a readable `main.js`. The guard rechecks both files before launch. Classification does not guarantee a successful load.
+- An optional installed `guard_local_broker.py` adapter can verify a Pi plugin request and its stage. The task remains heavy. Missing or invalid evidence leaves its scope unknown.
+- Static FFmpeg calls in Python wrappers can identify audio or media processing. These hints do not establish the workload or trigger a model request. Unknown heavy-task protection still applies.
+
 **Task recognition** counts an admitted command once when its slot is released. The queue keeps anonymous daily counts for the last 14 local calendar days: scope verified by local rules, scope verified locally with model assistance, or unknown. Overall coverage is the first two counts divided by all samples. A purpose hint alone is unknown. Project identity, permission to overlap and exit status do not determine scope. Exclude cancellations before admission, VM startups and legacy requests without a source. Model call logs are not backfilled.
 
 **Unknown tasks** retain the last 100 entries in slot release order, independently of the 14-day totals. Each entry contains admission time, a validated short project name when available, a fixed tool and action label, a scope reason and a model review status. Script names, raw arguments, full paths and model replies are excluded. Records stay in the originating machine’s queue database for on-demand access by its recognition panel. Neither `status` nor `status --panel` exposes this history. Previous totals cannot be converted into individual records.
+
+**Task IDs** are random 12-digit hexadecimal labels shared by the terminal, queue details and unknown-task records. Use `taskId` to match records. Only the separate `ref` is accepted for parallel approval. Re-entry uses a new ID and older records remain unlabeled.
 
 When the first task is waiting for memory and no task is running, a custom type check can also trigger a review if it is first in line for a solo run. Only known tool and option names are sent. Script names, configuration names and paths stay local. The scheduler rechecks the queue head, load and local evidence on reply. A verified task can start without waiting for the reply.
 
