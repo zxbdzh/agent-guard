@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 from agent_guard import WINDOW, win
 from guard_panel import Accounting
-from guard_usage import job_memory
+from guard_usage import StartupPeak, job_memory
 
 
 class JobIO(c.Structure):
@@ -105,6 +105,7 @@ def quiet_wait(job):
 def supervise(child, ticket, job, ready_file, verify):
     previous = signal = quiet_since = None
     busy = False
+    startup = StartupPeak()
     while True:
         try:
             return child.wait(timeout=1 if ticket.admitted else 2)
@@ -117,6 +118,8 @@ def supervise(child, ticket, job, ready_file, verify):
             current = readiness(point, ready_file) if point and ticket.admitted else None
         except (OSError, AttributeError):
             point = current = None
+        if ticket.admitted:
+            startup.add(point.memory if point else None, time.monotonic())
         level = load(previous, point) if point and previous else None
         if (level != 'quiet' or (ticket.admitted and (not current or current != signal
                 or point.members != previous.members or point.created != previous.created))):
@@ -138,6 +141,7 @@ def supervise(child, ticket, job, ready_file, verify):
                     continue
                 ticket.close(listening=True)
                 if not ticket.admitted:
+                    startup.finish(ticket)
                     print('[agent-guard] 监听已就绪，已归还名额', file=sys.stderr, flush=True)
             elif level == 'busy' and not busy:
                 ticket.listener_load(True)

@@ -244,11 +244,14 @@ class GuardTests(unittest.TestCase):
         buf = io.StringIO()
         ticket = g.Ticket('go', path=self.db)
         ticket.started = 0
-        with patch.object(ticket, 'poll', side_effect=['slot', 'slot', 'ram', '']), \
-             patch('guard_cli.time.monotonic', side_effect=[0, 300, 420]), \
-             patch('guard_cli.time.sleep'), redirect_stderr(buf):
+        ticket.diagnostic = '单跑预算 14.00 GiB，尚差 1.20 GiB'
+        with (patch.object(ticket, 'poll', side_effect=['slot', 'slot', 'ram', 'ram', 'ram', '']),
+              patch('guard_cli.time.monotonic', side_effect=[0, 300, 420, 600, 620]),
+              patch('guard_cli.time.sleep'), redirect_stderr(buf)):
             cli.wait_for_turn(ticket, None)
         self.assertEqual(buf.getvalue().count('已满 5 分钟'), 1)
+        self.assertEqual(buf.getvalue().count('已满 10 分钟'), 1)
+        self.assertEqual(buf.getvalue().count(ticket.diagnostic), 1)
         with self.assertRaisesRegex(ValueError, '发起'):
             cli.wait_for_turn(ticket, [os.getpid(), 1])
 
@@ -305,6 +308,49 @@ class GuardTests(unittest.TestCase):
             s['queue'][0]['owners'][1][1] -= 1
         self.assertFalse(g.status(self.db)['tasks'])
         self.assertFalse(g.inherited_slot(t.id, False, path=self.db))
+
+    def test_budget_worker_limits_preserve_smaller_values_and_opaque_arguments(self):
+        self.assertEqual([g.worker_limit(free, 100, 0) for free in (31, 30, 20, 15)], [4, 3, 2, 1])
+        self.assertEqual([g.worker_limit(48, 64, t) for t in (119, 120, 299, 300)], [4, 2, 2, 1])
+        for command, count, expected in [
+            ('go test -p=8 ./one -args -p=30', 2, 'go test -p=2 ./one -args -p=30'),
+            ('cargo build --jobs=1', 2, 'cargo build --jobs=1'),
+            ('cmake --build out --parallel 8', 3, 'cmake --build out --parallel 3'),
+            ('ninja -j8', 1, 'ninja -j1'),
+            ('gradle assemble', 2, 'gradle --no-daemon --max-workers=2 assemble'),
+            ('pnpm exec vitest run', 1, 'pnpm exec vitest --maxWorkers=1 run'),
+            ('wsl.exe -d Linux --exec cargo build', 1, 'wsl.exe -d Linux --exec cargo build --jobs 1'),
+            ('wsl -e go build ./pkg', 2, 'wsl -e go build -p 2 ./pkg'),
+        ]:
+            with self.subTest(command=command):
+                _, args, env = cli.plan(command.split(), {'RAYON_NUM_THREADS':'1'}, count)
+                self.assertEqual(args, expected.split())
+                self.assertEqual(env['GOMAXPROCS'], str(count))
+                self.assertEqual(env['RAYON_NUM_THREADS'], '1')
+        for cmd in (['wsl', '-e', 'bash', '-lc', 'cargo build'], ['wsl', 'go', 'build'],
+                    ['wsl', '-e', 'cargo', 'build', '--jobs=8'], ['wsl', '-e', 'go', 'build', '-p', '8']):
+            self.assertIsNone(cli.wsl_build(cmd))
+            self.assertEqual(cli.plan(cmd, {}, 1)[1], cmd)
+
+    def test_budget_launch_uses_admitted_cap_and_resolved_program(self):
+        ticket = g.Ticket('go', path=self.db)
+        def admit(item, parent):
+            item.workers = 2
+        with (patch('guard_cli.Ticket', return_value=ticket), patch('guard_cli.wait_for_turn', admit),
+              patch('guard_cli.workspace', return_value=(Path.cwd().stat(), None)),
+              patch('guard_cli.project_keys', return_value=None), patch('guard_cli.resolve', return_value=sys.executable),
+              patch('guard_cli.inherited_slot', return_value=False), patch('guard_cli.cap_job', return_value=(None, 625)) as cap,
+              patch('guard_cli.subprocess.Popen') as spawn, patch.object(ticket, 'track'),
+              patch.dict(os.environ, GOMAXPROCS='8'), redirect_stderr(io.StringIO())):
+            spawn.return_value.wait.return_value = 0
+            self.assertEqual(cli.run(['go', 'build', '-p=6', './pkg']), 0)
+            cap.assert_called_once_with(ticket.id, 2)
+            self.assertEqual(spawn.call_args.args[0], [sys.executable, 'build', '-p=2', './pkg'])
+            self.assertEqual(spawn.call_args.kwargs['env']['GOMAXPROCS'], '2')
+        with patch('guard_cli.win') as win:
+            win.GetActiveProcessorCount.return_value = 32
+            win.CreateJobObjectW.return_value = 42
+            self.assertEqual(cli.cap_job(ticket.id, 2)[1], 625)
 
     def test_limits_and_argument_boundaries(self):
         for command, expected in [

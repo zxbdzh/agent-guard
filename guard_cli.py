@@ -14,14 +14,14 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent_guard import (NOTICE, UNKNOWN_COMMAND, UNKNOWN_COMMAND_ACTIONS, Ticket, check, identity,
+from agent_guard import (DIAGNOSE, NOTICE, UNKNOWN_COMMAND, UNKNOWN_COMMAND_ACTIONS, Ticket, check, identity,
                          inherited_slot, job_name, known_scope, pair_request, status, win)
 import guard_scope as scope
 import guard_usage
 import guard_mygo
 import guard_watch
 
-def cap_job(ticket_id):
+def cap_job(ticket_id, workers=4):
     # 只把本次启动器和它新建的进程树放进 Windows 作业，不修改终端、Agent 或全机环境。
     # 即使 npm 脚本等间接启动了不识别并行参数的编译器，也限制总 CPU 时间。
     job = c.c_void_p(win.CreateJobObjectW(None, job_name(ticket_id)))
@@ -29,7 +29,7 @@ def cap_job(ticket_id):
     try:
         processors = win.GetActiveProcessorCount(0xffff)
         check(processors)
-        rate = min(10000, 40000 // processors)
+        rate = min(10000, 10000 * workers // processors)
         limits = (c.c_uint32 * 2)(0x01 | 0x04, rate)  # ENABLE | HARD_CAP
         check(win.SetInformationJobObject(job, 15, c.byref(limits), c.sizeof(limits)))
         check(win.AssignProcessToJobObject(job, c.c_void_p(-1)))
@@ -76,7 +76,25 @@ def gradle_main(argv):
             and argv[3] == 'org.gradle.launcher.GradleMain')
 
 
-def plan(argv, environ):
+def wsl_build(argv):
+    """只调整明确指定 --exec 的直接编译；不改 shell、包装脚本和用户自定义 jobs。"""
+    if Path(argv[0]).stem.lower() != 'wsl':
+        return None
+    i = 1
+    while i + 1 < len(argv) and argv[i] in ('-d', '--distribution', '-u', '--user', '--cd'):
+        i += 2
+    if argv[i:i+1] not in (['-e'], ['--exec']):
+        return None
+    cmd = argv[i+1:]
+    if cmd[:2] not in (['go', 'build'], ['cargo', 'build']):
+        return None
+    if any(arg.startswith(('-j', '--jobs', '--config=', '-p=', '--p=')) or arg in ('-p', '--p', '--', '--config', '--build-plan')
+           for arg in cmd[2:]):
+        return None
+    return i + 3
+
+
+def plan(argv, environ, workers=4):
     if not argv or not argv[0]:
         raise ValueError('缺少可执行程序')
     if environ.get('AGENT_GUARD_RUNNING') and not re.fullmatch('[a-f0-9]{32}', environ['AGENT_GUARD_RUNNING']):
@@ -84,16 +102,16 @@ def plan(argv, environ):
     args = list(argv)
     env = dict(environ)
     for name in ('GOMAXPROCS', 'CARGO_BUILD_JOBS', 'CMAKE_BUILD_PARALLEL_LEVEL', 'RAYON_NUM_THREADS'):
-        env[name] = bound(env.get(name), 4)
+        env[name] = bound(env.get(name), workers)
     tool = Path(args[0]).stem.lower()
     if gradle_main(args):
-        kind, inner, env = plan(['gradle', *args[4:]], environ)
+        kind, inner, env = plan(['gradle', *args[4:]], environ, workers)
         return kind, args[:4] + inner[1:], env
     # 只认明确指名测试器的调用；不能给未知的 package.json 脚本乱加选项。
     if tool in ('pnpm', 'yarn', 'npx', 'npm'):
         offset = 3 if args[1:3] == ['exec', '--'] else 2 if args[1:2] == ['exec'] else 1
         if len(args) > offset and args[offset] in ('jest', 'vitest') and (offset > 1 or tool != 'npm'):
-            name, inner, _ = plan(args[offset:], environ)
+            name, inner, _ = plan(args[offset:], environ, workers)
             return name, args[:offset] + inner, env
     kind = 'wsl' if tool == 'wsl' else 'build'
     if tool == 'go':
@@ -111,10 +129,10 @@ def plan(argv, environ):
         elif tool == 'cmake' and '--build' in args:
             bounded_args(args, ('-j', '--parallel'), int(env['CMAKE_BUILD_PARALLEL_LEVEL']))
         elif tool == 'ninja':
-            bounded_args(args, ('-j',), 4, ['-j', '4'])
+            bounded_args(args, ('-j',), workers, ['-j', str(workers)])
     elif tool in ('gradle', 'gradlew'):
         kind = 'gradle'
-        bounded_args(args, ('--max-workers',), 4, ['--max-workers=4'])
+        bounded_args(args, ('--max-workers',), workers, [f'--max-workers={workers}'])
         if '--daemon' in args:
             raise ValueError('受管 Gradle 请移除 --daemon，使用单次构建')
         if '--no-daemon' not in args:
@@ -124,7 +142,12 @@ def plan(argv, environ):
         single = ('--runInBand', '-i') if tool == 'jest' else ('--no-file-parallelism',)
         flags = ('--maxWorkers', '--max-workers', '-w') if tool == 'jest' else ('--maxWorkers', '--max-workers')
         if not any(x in args for x in single):
-            bounded_args(args, flags, 2, ['--maxWorkers=2'])
+            maximum = min(workers, 2)
+            bounded_args(args, flags, maximum, [f'--maxWorkers={maximum}'])
+    elif tool == 'wsl' and workers < 4:
+        pos = wsl_build(args)
+        if pos is not None:
+            args[pos:pos] = ['-p' if args[pos-2] == 'go' else '--jobs', str(workers)]
     return kind, args, env
 
 
@@ -155,7 +178,7 @@ def validate(args):
 
 
 def wait_for_turn(ticket, parent, child=None):
-    announced = reminded = False
+    announced = reminded = diagnosed = False
     lock_retries = 0
     while True:
         if child is not None and child.poll() is not None:
@@ -180,9 +203,14 @@ def wait_for_turn(ticket, parent, child=None):
                       file=sys.stderr, flush=True)
             print(f'[agent-guard] #{ticket.task_id} 排队：{why}', file=sys.stderr, flush=True)
             announced = True
-        if not reminded and time.monotonic() - ticket.started >= NOTICE:
+        elapsed = time.monotonic() - ticket.started
+        if not reminded and elapsed >= NOTICE:
             print(f'[agent-guard] 等待已满 5 分钟：{why}。已保留位置，可先做独立工作。', file=sys.stderr, flush=True)
             reminded = True
+        if not diagnosed and elapsed >= DIAGNOSE:
+            print(f'[agent-guard] #{ticket.task_id} 等待已满 10 分钟：{why}。{ticket.diagnostic}，'
+                  '保留排队位置，不强停其他任务。', file=sys.stderr, flush=True)
+            diagnosed = True
         time.sleep(2)
 
 
@@ -625,8 +653,18 @@ def run(argv, medium=False, service=False):
                     project_name=project_label[0] if project_label else None, command=command_label(argv) if unknown else None)
     ticket.source = evidence.source
     ticket.plugin = evidence.plugin
-    # 外部守护进程和长期服务无法按单个作业归因；工作区、入口或任务定义改变后不借用旧样本。
-    if ((project or evidence.hint) and group != 'service' and evidence.activity not in ('dev-build', 'dev') and evidence.source != '范围未知'
+    ticket.bounded_wsl = kind == 'wsl' and wsl_build(argv) is not None
+    tool = Path(argv[0]).stem.lower()
+    # 单凭 --service / --watch 不降门槛；包管理器的服务在 identify 中已核对实际脚本。
+    builtin = group == 'service' and (tool in scope.MANAGERS or scope.builtin_server(tool, argv[1:]))
+    ticket.tracked_service = bool(project and (evidence.readiness or builtin))
+    # 按已核实的启动入口区分服务历史，避免混用普通任务的全程峰值。
+    if ticket.tracked_service:
+        ticket.profile = scope.digest(['startup', project, str(Path.cwd()), evidence.definition,
+                                       executable.st_mtime_ns, str(target), head.hex() if head else None])
+    # 外部守护进程的运行用量不能按单个作业归因。
+    elif ((project or evidence.hint) and group != 'service' and evidence.activity not in ('dev-build', 'dev')
+            and evidence.source != '范围未知'
             and kind != 'gradle' and Path(argv[0]).stem.lower() not in ('dotnet', 'msbuild')):
         ticket.profile = scope.digest([project, str(Path.cwd()), evidence.activity, evidence.definition,
                                        executable.st_mtime_ns, str(target), head.hex() if head else None])
@@ -672,10 +710,18 @@ def run(argv, medium=False, service=False):
         if (not os.path.samestat(executable, current) or current.st_mtime_ns != executable.st_mtime_ns
                 or current.st_size != executable.st_size or identity(parent[0]) != parent):
             raise ValueError('排队期间发起进程或执行入口已变化，核实任务后再运行')
-        job, rate = cap_job(ticket.id)
+        # 排队期间余量可能改变。只重算并行参数，保留已核实的可执行文件和命令边界。
+        workers = ticket.workers
+        if workers in (1, 2, 3):
+            _, limited, env = plan(argv, os.environ, workers)
+            args[1:] = limited[1:]
+            validate(args)
+        else:
+            workers = 4
+        job, rate = cap_job(ticket.id, workers)
         env['AGENT_GUARD_RUNNING'] = ticket.id
         detail = f'{evidence.plugin} {evidence.activity}' if evidence.plugin else evidence.activity
-        print(f'[agent-guard] #{ticket.task_id} 已放行 {kind} · {detail}，新进程树 CPU 上限 {rate/100:g}%',
+        print(f'[agent-guard] #{ticket.task_id} 已放行 {kind} · {detail}，限 {workers} 路，新进程树 CPU 上限 {rate/100:g}%',
               file=sys.stderr, flush=True)
         if evidence.activity == 'dev-build':
             session = tempfile.TemporaryDirectory(prefix='agent-guard-', ignore_cleanup_errors=True)
@@ -703,9 +749,10 @@ def run(argv, medium=False, service=False):
         if group == 'service':
             # 开发服务不能终身占有重任务名额；错开启动高峰，CPU 限制仍随进程树生效。
             try:
-                return child.wait(timeout=15)
+                return guard_usage.service_start(child, win, job, ticket)
             except subprocess.TimeoutExpired:
                 ticket.close()
+                return child.wait()  # 已归还启动名额，不把常驻阶段再记作启动峰值。
         return guard_usage.measure(child, win, job, ticket, wsl)
     finally:
         if wsl:

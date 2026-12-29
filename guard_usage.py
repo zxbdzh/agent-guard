@@ -156,6 +156,50 @@ class WslMemory:
             self.pdh.PdhCloseQuery(self.query)
 
 
+class StartupPeak:
+    """只记启动至就绪的作业工作集；退出过早、采样失败或断档不能产生低估记录。"""
+    def __init__(self):
+        self.start = self.last = time.monotonic()
+        self.peak = self.count = 0
+        self.complete = True
+
+    def add(self, value, now):
+        self.complete &= bool(value) and 0 < now - self.last <= 3
+        self.last = now
+        self.count += 1
+        self.peak = max(self.peak, value or 0)
+
+    def finish(self, ticket):
+        if not ticket.profile or not self.complete or self.count < 3 or self.last - self.start < 3:
+            return
+        try:
+            record(ticket.path.with_suffix('.usage.db'), ticket.profile, self.peak,
+                   int(self.last - self.start), True, int(time.time()))
+        except (OSError, sqlite3.Error):
+            pass  # 不让统计故障中断服务或留住启动名额。
+
+
+def service_start(child, win, job, ticket):
+    if not job or not ticket.profile:
+        return child.wait(timeout=15)
+    startup = StartupPeak()
+    while True:
+        remaining = 15 - (time.monotonic() - startup.start)
+        if remaining <= 0:
+            if child.poll() is not None:
+                return child.returncode
+            startup.finish(ticket)
+            raise subprocess.TimeoutExpired('service', 15)
+        try:
+            return child.wait(timeout=min(1, remaining))
+        except subprocess.TimeoutExpired:
+            try:
+                value = resident_mib(win, job, os.getpid())
+            except (AttributeError, OSError):
+                value = None
+            startup.add(value, time.monotonic())
+
+
 def measure(child, win, job, ticket, wsl=None):
     measuring = job and ticket.profile
     peak = count = 0

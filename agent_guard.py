@@ -15,7 +15,8 @@ import guard_usage
 DB = Path(__file__).resolve().with_name('state') / 'guard.db'
 WINDOW, RECOVERY, NOTICE = 15, 30, 300
 FLEX_WINDOW, FLEX_TAIL = 40, 10
-FIRST_FREE = 8  # GiB，普通任务的首个名额，不下调服务和虚拟机启动保护。
+FIRST_FREE = 8  # 普通单跑和追加名额的预留；低内存特例只允许已验证的短检查。
+LIGHT_RESERVE, SLOW_AFTER, DIAGNOSE = 4, 120, 600
 STARTUP_HOLD, STARTUP_FREE = 12, 14
 BUSY, COOL = 70, 60
 PAIR_CPU, PAIR_DISK, PAIR_FREE = 45, 60, 18
@@ -83,13 +84,69 @@ def memory():
     return mem[1] / 2**30, mem[2] / 2**30
 
 
+def paging():
+    """页读写是累计页数，压缩进程是字节。不可用时禁止走放宽路径，不用零补缺。"""
+    query = c.c_void_p()
+    try:
+        pdh = c.WinDLL('pdh')
+        if pdh.PdhOpenQueryW(None, None, c.byref(query)):
+            return None
+        counters = []
+        for path in (r'\Memory\Pages Input/sec', r'\Memory\Pages Output/sec',
+                     r'\Process(Memory Compression)\Working Set - Private'):
+            handle = c.c_void_p()
+            if pdh.PdhAddEnglishCounterW(query, path, None, c.byref(handle)):
+                break
+            counters.append(handle)
+        if len(counters) < 2 or pdh.PdhCollectQueryData(query):
+            return None
+        values = []
+        for handle in counters:
+            raw = guard_usage.RawCounter()
+            if pdh.PdhGetRawCounterValue(handle, None, c.byref(raw)) or raw.status not in (0, 1) or raw.value < 0:
+                break
+            values.append(raw.value)
+        return values if len(values) >= 2 else None
+    except (AttributeError, OSError):
+        return None
+    finally:
+        if query:
+            pdh.PdhCloseQuery(query)
+
+
+def update_pressure(state, history, complete):
+    """普通程序加载 DLL 也会读页；结合写出或压缩增长判定压力。"""
+    now = history[-1][0]
+    pages = [p[7] if len(p) > 7 else None for p in history]
+    measurable = complete and all(pages) and all(
+        a[0] <= b[0] and a[1] <= b[1] for a, b in zip(pages, pages[1:]))
+    state.pop('paging', None)
+    if not measurable:
+        state.pop('calmSince', None)
+        return
+    dt = now - history[0][0]
+    start, end = pages[0], pages[-1]
+    reads, writes = [(end[i]-start[i])/dt for i in range(2)]
+    growth = ((end[2]-start[2])/2**20/dt if all(len(p) > 2 for p in pages) else None)
+    state['paging'] = dict(inputPagesPerSec=round(reads), outputPagesPerSec=round(writes),
+                           compressedMiBPerSec=round(growth, 1) if growth is not None else None)
+    if reads >= 1024 and (writes >= 1024 or (growth is not None and growth >= 16)):
+        state['pagingHeld'] = True
+    if (not state['backfillLoad'] or listener_busy(state) or reads >= 1024 and writes >= 256
+            or writes >= 1024 or (growth is not None and growth >= 8)):
+        state.pop('calmSince', None)
+    elif now - state.setdefault('calmSince', now) >= RECOVERY:
+        state.pop('pagingHeld', None)
+        state.pop('loadRecovery', None)
+
+
 def sample():
     # 同一张采样票据同时记录单调时钟和墙上时间：前者算窗口，后者区分重启与并发旧票据。
     now, wall = time.monotonic(), time.time()
-    _, free = memory()
+    physical, free = memory()
     idle, kernel, user = c.c_uint64(), c.c_uint64(), c.c_uint64()
     check(win.GetSystemTimes(c.byref(idle), c.byref(kernel), c.byref(user)))
-    return [now, idle.value, kernel.value + user.value, free, wall]
+    return [now, idle.value, kernel.value + user.value, free, wall, physical]
 
 
 def head_waiter(state):
@@ -153,7 +210,7 @@ def recovery_progress(item, end):
 
 def memory_reason(free, high):
     if free < FIRST_FREE:
-        return f'可用内存低于 {FIRST_FREE} GiB，暂停新任务'
+        return f'可用内存低于 {FIRST_FREE} GiB，普通任务等待，轻量检查需单独核验'
     if round(free, 1) >= high:  # 不能把 13.99 显示成已经达到 14。
         return f'可用内存低于 {high} GiB'
     return f'可用内存 {free:.1f} GiB，需 ≥ {high} GiB'
@@ -231,13 +288,16 @@ def observe(state, point):
         missing = (len(point) < 5 or not point[4] or len(history[-1]) < 5
                    or point[4].keys() != history[-1][4].keys())
         # 只有启动项等内存时，任一次回到启动线都应停止让行。普通队首不受启动线影响。
+        if missing or listener_busy(state) or (len(point) > 7 and not point[7]):
+            state.pop('calmSince', None)
         if missing or (head and is_startup(head) and free >= STARTUP_FREE):
             state['backfillLoad'] = False
-        if missing or free < PAIR_FREE:
+        pressure = free <= .20 * state.get('totalGiB', 0)
+        if missing or pressure or free < PAIR_FREE:
             state.pop('pairSince', None)
-        if missing or free < LIGHT_PAIR_FREE:
+        if missing or pressure or free < LIGHT_PAIR_FREE:
             state.pop('lightPairSince', None)
-        if missing or free < FOURTH_FREE:
+        if missing or pressure or free < FOURTH_FREE:
             state.pop('slotSince20', None)
         if head and head.get('recoveryPoints') and (missing or free < minimum):
             head.pop('recoveryPoints')
@@ -250,6 +310,8 @@ def observe(state, point):
                 gate['reason'] = memory_reason(free, high)
         return active['reason']
     history.append(point)
+    if len(point) > 6:
+        state['totalGiB'] = point[6]
     while len(history) > 1 and now - history[1][0] >= WINDOW:
         history.pop(0)
     start, old_idle, old_total, _ = history[0][:4]
@@ -276,12 +338,17 @@ def observe(state, point):
     # 用未取整的负载判断单跑，避免把刚越线的值当成达标。
     state['backfillLoad'] = (complete and disk is not None and disk <= DISK_COOL
                              and cpu is not None and cpu <= COOL)
+    # 内存特例不能缩短已触发的 CPU、磁盘恢复窗口。
+    if (cpu is not None and cpu >= BUSY) or (disk is not None and disk >= DISK_BUSY):
+        state['loadRecovery'] = True
+    update_pressure(state, history, complete and now - start >= WINDOW)
     for gate, low, high in gates:
         update_gate(gate, low, high, now - start, now, cpu, free, disk)
     if head and active.get('held'):
         recovery_sample(head, now, cpu, free, disk if complete else None)
     # 放行与展示分开：缺盘、计数回退、超线都不能沿用上一段的稳定时间。
-    stable = (not listener_busy(state) and not state['reason'] and complete and disk is not None
+    stable = (not listener_busy(state) and not state.get('pagingHeld') and not state['reason']
+              and free > .20 * state.get('totalGiB', 0) and complete and disk is not None
               and disk <= PAIR_DISK and cpu is not None and cpu <= PAIR_CPU)
     for key, minimum in (('pairSince', PAIR_FREE), ('lightPairSince', LIGHT_PAIR_FREE),
                          ('slotSince20', FOURTH_FREE)):
@@ -655,19 +722,76 @@ def reserve_reason(left, action):
     return f'历史估算{label} GiB，暂不{action}'
 
 
-def solo_blocker(state, item, free):
+def worker_limit(free, total, waited):
+    # 只降启动时的上限。排队两分钟最多两路，五分钟最多一路。
+    level = 1 if free <= total * .15 else 2 if free <= total * .20 else 3 if free <= total * .30 else 4
+    return min(level, 1 if waited >= NOTICE else 2 if waited >= SLOW_AFTER else 4)
+
+
+def calm(state):
+    samples = state.get('samples')
+    return (samples and state.get('backfillLoad') and not listener_busy(state)
+            and not state.get('pagingHeld') and not state.get('loadRecovery') and 'calmSince' in state
+            and samples[-1][0] - state['calmSince'] >= WINDOW)
+
+
+def budget(state, item):
+    """首项所需的可用内存。降低并行度不代表已知内存峰值也会按比例降低。"""
+    usage = state.get('_history', {}).get(item.get('profile'), {})
+    peak = usage.get('peakMiB', 0) / 1024
+    now = state['samples'][-1][0] if state.get('samples') else 0
+    waited = max(0, now - item.get('since', now))
+    total = state.get('totalGiB', 0)
+    safe = total > 0 and item.get('project') and calm(state)
     if is_startup(item):
-        return ''
-    peak = state.get('_history', {}).get(item.get('profile'), {}).get('peakMiB')
+        # 虚拟机、未核实服务仍走原启动门槛。开发服务按启动阶段采样，不按其整个生命周期估算。
+        verified = item.get('trackedService')
+        if safe and verified and item['kind'] not in EXCLUSIVE:
+            if peak:
+                return max(10, FIRST_FREE + peak), 'servicePeak'
+            if waited >= SLOW_AFTER:
+                return 12, 'serviceSlow'
+        return max(STARTUP_FREE, FIRST_FREE + peak), 'startup'
     if peak:
-        left = free - peak / 1024
-        return reserve_reason(left, '启动') if left < FIRST_FREE else ''
+        if safe and known_scope(item) and light_task(state, item) and waited >= RECOVERY:
+            return max(LIGHT_RESERVE, total * .05) + peak, 'light'
+        return FIRST_FREE + peak, 'peak'
     if item['kind'] == 'wsl' and item.get('activity') == 'build':
-        # 新脚本常常没有历史。预留 10 GiB 给编译和文件缓存，小内存机器不设不可达门槛。
-        required = max(FIRST_FREE, min(FIRST_FREE + 10, int(memory()[0] * 0.75)))
-        if free < required:
-            return f'WSL 构建样本不足，需 {required} GiB 可用内存'
-    return ''
+        # 仅明确直启且可向 Linux 编译器传入单路上限时，允许使用较小的冷启动预算。
+        required = max(FIRST_FREE, min(FIRST_FREE + 10, int((total or memory()[0]) * .75)))
+        if safe and item.get('boundedWsl') and waited >= NOTICE:
+            return min(required, FIRST_FREE + 4), 'wslSingle'
+        return required, 'wslCold'
+    return FIRST_FREE, 'ordinary'
+
+
+def solo_blocker(state, item, free):
+    required, mode = budget(state, item)
+    total = state.get('totalGiB', 0)
+    if free <= .05 * total:
+        return '内存使用率达到 95%，暂停新任务'
+    if free <= .10 * total and mode != 'light':
+        return '内存使用率达到 90%，仅允许有低负载历史的独立检查或测试'
+    if free >= required:
+        return ''
+    if mode == 'peak':
+        return reserve_reason(free - (required - FIRST_FREE), '启动')
+    if mode == 'wslCold':
+        return f'WSL 构建样本不足，需 {required} GiB 可用内存'
+    if mode in ('light', 'servicePeak', 'serviceSlow', 'wslSingle'):
+        return f'可用 {free:.2f} GiB，单跑预算需 {required:.2f} GiB'
+    return memory_reason(free, required)
+
+
+def special_lane(state, item, free):
+    # 连续低负载才能借用首个名额，不用“等得够久”覆盖 CPU、磁盘或换页保护。
+    if not calm(state) or solo_blocker(state, item, free):
+        return False
+    required, mode = budget(state, item)
+    if mode == 'light':
+        peak = state['_history'][item['profile']]['peakMiB'] / 1024
+        return free < FIRST_FREE + peak or free <= .10 * state['totalGiB']
+    return mode in ('servicePeak', 'serviceSlow') and required < STARTUP_FREE and free < STARTUP_FREE
 
 
 def estimate(state, item, free):
@@ -704,6 +828,8 @@ def pair_blocker(state, item, recent=True, free=float('inf')):
     minimum = pair_minimum(state, item)
     if free < minimum:
         return f'新增名额需 {minimum} GiB，当前可用 {free:.1f} GiB'
+    if state.get('pagingHeld') or free <= .20 * state.get('totalGiB', 0):
+        return '换页或内存压力较高，不追加名额'
     if state.get('reason'):
         return state['reason']
     if state.get('cpu') is None or state.get('disk') is None:
@@ -734,7 +860,7 @@ def history_first(state):
         return None
     now, _, _, free = state['samples'][-1][:4]
     # 即使优先项的启动器停在轮询之间，也不能让队首一直等下去。
-    if now - head['frontAt'] >= RECOVERY or solo_blocker(state, head, free):
+    if head.get('priorResource') or now - head['frontAt'] >= RECOVERY or solo_blocker(state, head, free):
         return None
     seen = set()
     for item in state['queue']:
@@ -758,27 +884,25 @@ def backfill(state, *, review=False):
     """队首仅因内存不足等待时借出首个名额，不改变并行候选和确认规则。"""
     head = head_waiter(state)
     if (listener_busy(state) or not head or head['frontAt'] is None or not state.get('samples')
-            or not state.get('backfillLoad') or any(q['running'] for q in state['queue'])
-            or state.get('ordinary', {}).get('reason') != ''):
+            or not state.get('backfillLoad') or state.get('pagingHeld') or any(q['running'] for q in state['queue'])):
         return None
     now, _, _, free = state['samples'][-1][:4]
-    # 每次单跑结束都留一整段恢复时间。达到启动线时，即使还在恢复也优先等队首。
-    if free < FIRST_FREE or now - head['frontAt'] < RECOVERY:
+    # 每次借位后重新给队首 30 秒。预算已够就不越过，保留同项目顺序。
+    if now - head['frontAt'] < RECOVERY or not solo_blocker(state, head, free):
         return None
-    if is_startup(head):
-        if free >= STARTUP_FREE:
-            return None
-    elif not head.get('project') or not solo_blocker(state, head, free):
+    if not is_startup(head) and not head.get('project'):
         return None
+    normal = state.get('ordinary', {}).get('reason') == ''
     seen = set()
     for q in state['queue']:
         project = q.get('project') or ()
-        if project and seen.isdisjoint(project) and not q.get('peer'):
-            if review and category(q) == 'heavy' and q.get('source') == '自定义检查待识别':
+        if (q is not head and project and seen.isdisjoint(project) and not is_startup(q)
+                and not q.get('peer') and not q.get('decision')):
+            if normal and review and category(q) == 'heavy' and q.get('source') == '自定义检查待识别':
                 return q
             if (category(q) == 'medium' and known_scope(q)
                     and (q.get('activity') in ('check', 'test', 'build') or q.get('source') == '指定包检查')
-                    and not solo_blocker(state, q, free)):
+                    and not solo_blocker(state, q, free) and (normal or special_lane(state, q, free))):
                 return q
         # 不把同一工程的检查移到它先前的构建或服务之前。
         seen.update(project)
@@ -786,6 +910,8 @@ def backfill(state, *, review=False):
 
 
 def waiting_reason(state, item, recent=True, free=float('inf')):
+    if state.get('pagingHeld'):
+        return '换页压力保护，等待完整读数且负载稳定 30 秒'
     if listener_busy(state):
         return '监听服务负载回升，等它稳定后再启动'
     queue = state['queue']
@@ -820,7 +946,8 @@ def waiting_reason(state, item, recent=True, free=float('inf')):
             if item is chosen:
                 return '让历史负载较低的任务先单跑一次'
         if chosen is not item:
-            if recent and backfill(state) is item:
+            if (recent and backfill(state) is item and
+                    not solo_blocker(state, item, min(free, state['samples'][-1][3]))):
                 return ''
             return '按顺序等待前面的任务'
     if not recent:
@@ -829,8 +956,10 @@ def waiting_reason(state, item, recent=True, free=float('inf')):
     if not running:
         free = min(free, state['samples'][-1][3])
         blocker = solo_blocker(state, item, free)
-        if free >= FIRST_FREE and blocker:
+        if blocker:
             return blocker
+        if special_lane(state, item, free):
+            return ''
     if gate.get('reason'):
         if not running and head_waiter(state) is item and gate.get('held'):
             progress = recovery_progress(item, state['samples'][-1][0])
@@ -888,6 +1017,10 @@ class Ticket:
         self.owner = owner_label(owner or os.getenv('HC_TERMINAL_ID'))
         self.started = time.monotonic()
         self.admitted = False
+        self.workers = 4
+        self.bounded_wsl = False
+        self.diagnostic = ''
+        self.tracked_service = False
 
     def poll(self):
         if self.admitted:
@@ -944,6 +1077,8 @@ class Ticket:
         wall = raw[4] if len(raw) > 4 else time.time()
         counters = disks()
         point = raw[:4] + [counters, wall]
+        if len(raw) > 5:
+            point.extend([raw[5], paging()])
         with transaction(self.path, schedule=True, incoming=self.profile) as state:
             queue = state['queue']
             if not any(q['id'] == self.id for q in queue):
@@ -952,7 +1087,8 @@ class Ticket:
                                   owners=[identity(os.getpid())], since=self.started, running=False,
                                   frontAt=None,
                                   project=self.project, service=self.service, requester=self.requester, source=self.source,
-                                  activity=self.activity, profile=self.profile))
+                                  activity=self.activity, profile=self.profile, boundedWsl=self.bounded_wsl,
+                                  trackedService=self.tracked_service))
             head = head_waiter(state)
             if head and head['frontAt'] is None:
                 head['frontAt'] = max(head['since'], point[0])
@@ -963,9 +1099,28 @@ class Ticket:
             reason = waiting_reason(state, item)
             if reason:
                 first = queue[0]
+                if point[0] - self.started >= DIAGNOSE:
+                    available = state['samples'][-1][3]
+                    if first['running']:
+                        self.diagnostic = f"前项 #{first.get('taskId', '?')} 仍在运行，当前可用 {available:.2f} GiB"
+                    else:
+                        required, _ = budget(state, first)
+                        self.diagnostic = (f"队首 #{first.get('taskId', '?')}，当前可用 {available:.2f} GiB，"
+                                           f"单跑预算 {required:.2f} GiB")
+                        if required > available:
+                            self.diagnostic += f'，尚差 {required-available:.2f} GiB'
+                        elif first is not item:
+                            self.diagnostic += '，' + (waiting_reason(state, first) or '等队首启动')
                 if self.kind in EXCLUSIVE and first is not item:
                     return f'前面有 {first["kind"]} ({first["owner"]})：{reason}'
                 return reason
+            free = state['samples'][-1][3]
+            low = special_lane(state, item, free)
+            self.workers = worker_limit(free, state.get('totalGiB', 0), state['samples'][-1][0] - self.started)
+            if low and not is_startup(item):
+                self.workers = 1
+                item['lowMemoryTest'] = True
+            item['workers'] = self.workers
             _, earlier = candidate(queue, state)
             if not queue[0]['running'] and item is not queue[0]:
                 earlier_priority = history_first(state) is item
@@ -1019,6 +1174,7 @@ class Ticket:
             if listener:
                 listener['busy'] = busy
                 if busy:
+                    state.pop('calmSince', None)
                     state.pop('pairSince', None)
                     state.pop('lightPairSince', None)
                     state.pop('slotSince20', None)
@@ -1093,9 +1249,26 @@ def status(path=DB, *, panel=False):
                     pairWait=pair_seconds(state, minimum, running_count) if recent and 0 < running_count < MAX_TASKS else None,
                     pairStableSeconds=stable_seconds, samplingReason=gate.get('reason') if recent else None,
                     tasks=tasks)
+        if recent:
+            info['paging'] = state.get('paging')
+            info['pagingHeld'] = bool(state.get('pagingHeld'))
+            if info['pagingHeld']:
+                info['samplingReason'] = '换页压力保护，等待完整读数且负载稳定 30 秒'
         if state.get('listeners'):
             info['listeners'] = [dict(owner=s['owner'], busy=s['busy']) for s in state['listeners'].values()]
         for row, entry in zip(tasks, state['queue']):
+            if entry['running']:
+                row['workers'] = entry.get('workers', 4)
+            elif recent:
+                need, mode = budget(state, entry)
+                if entry is head:
+                    info['samplingReason'] = row['waitReason']
+                    high, low = need, min(low, need)
+                row['soloBudget'] = dict(mode=mode, requiredGiB=round(need, 3),
+                                         shortGiB=round(max(0, need - checked_free), 3))
+                row['workers'] = worker_limit(checked_free, state.get('totalGiB', 0), row['waitSeconds'])
+                if mode == 'light' and special_lane(state, entry, checked_free):
+                    row['workers'] = 1
             if valid_task_id(entry.get('taskId')):
                 row['taskId'] = entry['taskId']
             if entry.get('plugin') in ('btw', 'refine', 'subagents'):
@@ -1123,7 +1296,7 @@ def status(path=DB, *, panel=False):
             ahead = min(row['waitSeconds'], max(0, int(end - entry['since'] - entry.get('priorResource', 0))))
             row.update(aheadSeconds=ahead, resourceSeconds=row['waitSeconds']-ahead)
             if (entry is head and not listener_busy(state) and recent and gate.get('held')
-                    and not solo_blocker(state, head, checked_free)):
+                    and not special_lane(state, head, checked_free) and not solo_blocker(state, head, checked_free)):
                 row['recovery'] = recovery_progress(head, state['samples'][-1][0])
                 row['lastBreak'] = head.get('lastBreak')
     if panel:

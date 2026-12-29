@@ -1456,6 +1456,253 @@ class Admission(unittest.TestCase):
             self.assertEqual(self.advance(a, 30), 30)
             self.assertFalse(b.admitted)
 
+    def adaptive_samples(self, *, total=64, page_rate=0):
+        self.enterContext(patch('agent_guard.time.monotonic', lambda: self.t))
+        self.enterContext(patch('agent_guard.sample', lambda: [self.t, (100-self.cpu)*self.t,
+            100*self.t, self.free, 1000+self.t, total]))
+        self.enterContext(patch('agent_guard.paging', lambda: [self.t*page_rate, self.t*page_rate, 0]))
+
+    def test_budget_runs_light_checks_repeatedly_while_heavy_waits(self):
+        self.adaptive_samples()
+        self.free = 6
+        head = self.ticket('A', 'build')
+        self.history(head, peak=4096)
+        same, other, last = [self.ticket(name) for name in 'ABC']
+        for item in (same, other, last):
+            item.activity = 'test'
+            self.history(item, peak=512)
+        for item in (head, same, other, last):
+            self.assertTrue(item.poll())
+        self.assertIsNone(self.advance(other, 25))
+        self.t = 30
+        self.assertTrue(same.poll())
+        self.assertFalse(other.poll())
+        self.assertEqual(other.workers, 1)
+        self.assertTrue(g.status(self.db)['tasks'][0]['soloMedium'])
+        self.assertTrue(last.poll())
+        other.close()
+        self.assertEqual(self.advance(last, 65), 60)
+        last.close()
+        self.assertFalse(head.admitted)
+        self.free = 12.5
+        self.assertIsNotNone(self.advance(head, 110))
+        self.assertEqual(head.workers, 2)
+
+    def test_budget_light_lane_rechecks_pressure_history_and_reserve(self):
+        self.adaptive_samples()
+        self.free = 5
+        task = self.ticket('A')
+        task.activity = 'check'
+        self.history(task, peak=1024)
+        self.assertTrue(task.poll())
+        self.assertIsNone(self.advance(task, 25))
+        self.t = 30
+        self.assertFalse(task.poll())
+        row = g.status(self.db)['tasks'][0]
+        self.assertEqual((row['workers'], row['lowMemoryTest']), (1, True))
+        task.close()
+        for name, changes in [('unverified', {'source':'范围未知'}), ('heavy', {'kind':'build'}),
+                              ('no-history', {'profile':None}), ('startup', {'service':True}),
+                              ('no-project', {'project':None}), ('build', {'activity':'build'})]:
+            q = self.ticket('B')
+            q.activity = 'test'
+            self.history(q)
+            vars(q).update(changes)
+            self.assertTrue(q.poll(), name)
+            self.assertIsNone(self.advance(q, self.t + 40), name)
+            q.close()
+        self.free = 4.99
+        low = self.ticket('C')
+        low.activity = 'test'
+        self.history(low)
+        self.assertTrue(low.poll())
+        self.assertIsNone(self.advance(low, self.t + 40))
+
+    def test_budget_paging_blocks_even_when_memory_is_plentiful(self):
+        self.adaptive_samples(page_rate=4096)
+        job = self.ticket('A')
+        self.free = 16
+        self.assertTrue(job.poll())
+        self.assertIsNone(self.advance(job, 35))
+        self.assertIn('换页', job.poll())
+        with patch('agent_guard.paging', return_value=[35*4096,35*4096,0]):
+            self.assertIsNone(self.advance(job, 55))
+            self.assertIsNotNone(self.advance(job, 90))
+
+    def test_budget_service_and_direct_wsl_relax_only_after_safe_wait(self):
+        self.adaptive_samples()
+        self.free = 12.5
+        service = self.ticket('A', 'build')
+        service.service, service.activity, service.tracked_service = True, 'service', True
+        self.assertTrue(service.poll())
+        self.assertIsNone(self.advance(service, 115))
+        self.assertEqual(self.advance(service, 120), 120)
+        self.assertEqual(service.workers, 2)
+        service.close()
+        wsl = self.ticket('B', 'wsl')
+        wsl.activity, wsl.bounded_wsl = 'build', True
+        self.assertTrue(wsl.poll())
+        self.assertIsNone(self.advance(wsl, 415))
+        self.assertEqual(self.advance(wsl, 420), 420)
+        self.assertEqual(wsl.workers, 1)
+
+    def test_budget_high_pressure_cannot_take_pair_or_bypass_busy_listener(self):
+        self.adaptive_samples()
+        self.free = 6.3
+        head = self.ticket('A')
+        head.activity = 'test'
+        self.history(head)
+        self.assertTrue(head.poll())
+        with patch('agent_guard.paging', return_value=None):
+            self.assertIsNone(self.advance(head, 80))
+        with patch('agent_guard.listener_busy', return_value=True):
+            self.assertIsNone(self.advance(head, 130))
+        self.assertTrue(head.poll())
+        self.assertIsNotNone(self.advance(head, 170))
+        self.free = 24
+        other = self.ticket('B')
+        self.assertIsNone(self.advance(other, 235))
+        self.assertNotIn('pairWith', g.status(self.db)['tasks'][1])
+
+    def test_budget_eighty_percent_still_runs_known_build_and_keeps_peak(self):
+        self.adaptive_samples()
+        self.free = 12.8
+        job = self.ticket('A', 'go')
+        self.history(job, peak=4096)
+        self.assertTrue(job.poll())
+        self.assertEqual(self.advance(job, 15), 15)
+        self.assertEqual(job.workers, 2)
+        job.close()
+        large = self.ticket('B', 'go')
+        self.history(large, peak=6144)
+        self.assertTrue(large.poll())
+        self.assertIsNone(self.advance(large, 615))
+        self.assertIn('1.20 GiB', large.diagnostic)
+        row = g.status(self.db)['tasks'][0]
+        self.assertEqual(row['workers'], 1)
+        self.assertEqual(row['soloBudget']['shortGiB'], 1.2)
+        self.assertEqual(row['soloBudget']['requiredGiB'], 14)
+        self.free = 14
+        self.assertEqual(self.advance(large, 620), 620)
+        self.assertEqual(large.workers, 1)
+
+    def test_budget_service_measures_startup_not_lifetime(self):
+        from subprocess import TimeoutExpired
+        from unittest.mock import Mock
+        self.adaptive_samples()
+        self.free = 11
+        service = self.ticket('A', 'medium:build')
+        service.service, service.activity, service.profile = True, 'service', 'startup'
+        service.tracked_service = True
+        child = Mock()
+        child.poll.return_value = None
+        def wait(timeout):
+            self.t += timeout
+            raise TimeoutExpired('dev', timeout)
+        child.wait.side_effect = wait
+        with patch('guard_usage.resident_mib', return_value=1024) as measure:
+            for _ in range(5):
+                with self.assertRaises(TimeoutExpired):
+                    cli.guard_usage.service_start(child, g.win, True, service)
+            self.assertEqual(measure.call_count, 75)
+        self.assertTrue(service.poll())
+        self.assertEqual(self.advance(service, 110), 105)
+        self.assertEqual(service.workers, 2)
+        service.close()
+        bigger = self.ticket('B', 'build')
+        bigger.service, bigger.activity, bigger.tracked_service = True, 'service', True
+        self.history(bigger, peak=8192)
+        self.free = 15
+        self.assertIsNone(self.advance(bigger, 430))
+        self.free = 16
+        self.assertEqual(self.advance(bigger, 435), 435)
+
+    def test_budget_no_relaxation_for_vm_unknown_service_or_opaque_wsl(self):
+        self.adaptive_samples()
+        self.free = 12.8
+        for kind in ('avd', 'virtualbox', 'build', 'wsl'):
+            job = self.ticket('A', kind)
+            job.activity = 'build' if kind == 'wsl' else 'service'
+            job.service = kind == 'build'
+            job.source = '范围未知'
+            self.assertTrue(job.poll())
+            self.assertIsNone(self.advance(job, self.t + 320))
+            job.close()
+
+    def test_budget_paging_requires_more_than_file_reads_and_rechecks_dips(self):
+        self.adaptive_samples()
+        self.free = 6
+        small = self.ticket('A')
+        small.activity = 'test'
+        self.history(small, peak=512)
+        self.assertTrue(small.poll())
+        with patch('agent_guard.paging', lambda: [self.t*4000, 0, self.t*20*2**20]):
+            self.assertIsNone(self.advance(small, 30))
+            self.assertTrue(g.status(self.db)['pagingHeld'])
+        with patch('agent_guard.paging', lambda: [self.t*4000, 0, 600*2**20]):
+            self.assertIsNone(self.advance(small, 55))
+            self.assertEqual(self.advance(small, 80), 70)
+
+    def test_budget_no_new_slots_under_pressure_on_large_hosts(self):
+        self.adaptive_samples(total=128)
+        self.free = 25
+        a = self.start()
+        b = self.ticket('B')
+        self.assertIsNone(self.advance(b, 55))
+        self.assertNotIn('pairWith', g.status(self.db)['tasks'][1])
+        self.free = 26
+        self.assertIsNone(self.advance(b, 85))
+        self.assertNotIn('pairWith', g.status(self.db)['tasks'][1])
+        self.assertIsNone(self.advance(b, 90))
+        self.assertEqual(g.status(self.db)['tasks'][1]['pairWith'], a.id)
+        a.close()
+        self.free = 6.4
+        self.assertIn('95%', b.poll())
+        self.free = 12
+        self.t += 5
+        self.assertIn('90%', b.poll())
+
+    def test_budget_old_queue_and_samples_preserve_order_and_default_protection(self):
+        self.adaptive_samples()
+        self.free = 12.5
+        old, small = self.ticket('A', 'wsl'), self.ticket('B')
+        old.activity, small.activity = 'build', 'check'
+        self.assertTrue(old.poll())
+        with g.transaction(self.db) as state:
+            for key in ('boundedWsl', 'trackedService'):
+                state['queue'][0].pop(key)
+            state['samples'][0] = state['samples'][0][:6]
+            state.pop('totalGiB')
+        self.assertTrue(small.poll())
+        self.assertEqual(self.advance(small, 35), 30)
+        small.close()
+        self.assertIsNone(self.advance(old, 305))
+        with patch('guard_argus.latest', return_value=None), patch('guard_panel.avd_status', return_value=None):
+            panel = g.status(self.db, panel=True)
+        self.assertEqual(panel['tasks'][0]['taskId'], old.task_id)
+        self.assertEqual(panel['limits']['memoryHigh'], 18)
+        self.assertIn('18 GiB', panel['samplingReason'])
+        self.free = 18
+        self.assertEqual(self.advance(old, 310), 310)
+
+    def test_budget_recovered_head_runs_before_another_short_check(self):
+        self.adaptive_samples()
+        self.free = 11
+        head = self.ticket('A', 'go')
+        self.history(head, peak=4096)
+        small, another = self.ticket('B'), self.ticket('C')
+        self.assertTrue(head.poll())
+        for job in (small, another):
+            job.activity = 'check'
+            self.history(job, peak=512)
+            self.assertTrue(job.poll())
+        self.assertEqual(self.advance(small, 30), 30)
+        small.close()
+        self.free = 12
+        self.t += 5
+        self.assertTrue(another.poll())
+        self.assertFalse(head.poll())
+
     def test_wsl_cold_build_waits_and_lends_only_one_serial_slot(self):
         with patch('agent_guard.time.monotonic', lambda: self.t), patch('agent_guard.memory', return_value=(64, 11)):
             self.free = 11.16
