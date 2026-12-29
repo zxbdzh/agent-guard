@@ -2068,6 +2068,11 @@ class Admission(unittest.TestCase):
                          command=cli.command_label(['python', 'hidden.py', '--key=opaque']))
         first.source = '范围未知'
         self.assertTrue(first.poll())
+        with patch('guard_argus.latest', return_value=None), patch('guard_panel.avd_status', return_value=None):
+            panel = g.status(self.db, panel=True)['tasks'][0]
+            self.assertRegex(panel['taskId'], r'^[a-f0-9]{12}$')
+            self.assertEqual(panel['taskId'], first.task_id)
+            self.assertNotIn('ref', panel)
         with patch('agent_guard.time.time', return_value=1767225600.875):
             self.assertEqual(self.advance(first, 15), 15)
         # 只模拟放行时间，不改变归还时用于 14 天计数的本机日期。
@@ -2088,7 +2093,9 @@ class Admission(unittest.TestCase):
             newest, oldest = state['unknownTasks']
             self.assertEqual(newest['at'], 1767225601)
             self.assertEqual(newest['project'], '项目未核实')
-            self.assertEqual(oldest, {'project': 'demo', 'at': 1767225600, 'command': 'python <脚本>.py',
+            self.assertEqual(newest['taskId'], recovered.task_id)
+            self.assertNotEqual(newest['taskId'], oldest['taskId'])
+            self.assertEqual(oldest, {'taskId': first.task_id, 'project': 'demo', 'at': 1767225600, 'command': 'python <脚本>.py',
                                       'reason': '本地规则无法核实执行范围，且无安全复核线索', 'ai': '无安全线索，未调用'})
             self.assertEqual(datetime.fromtimestamp(oldest['at'], UTC).isoformat(), '2026-01-01T00:00:00+00:00')
             self.assertEqual(g.recognition_summary(state['recognitionDays'])['unknown'], 3)
@@ -2101,6 +2108,7 @@ class Admission(unittest.TestCase):
         row = {'project': 'demo', 'at': 1767225600, 'command': 'python <脚本>.py',
                'reason': '脚本线索不足以核实执行范围', 'ai': '识别超时'}
         bad = [None, [], {}, dict(row, extra='meta'), dict(row, at=True), dict(row, at='1767225600'),
+               dict(row, taskId='private-text'), dict(row, taskId='a'*32), dict(row, taskId=None),
                dict(row, at=1.0), dict(row, at=253402300800), dict(row, project='test@example.invalid'),
                dict(row, project='C:/repo'), dict(row, project='Abc123Def456Ghi789Jkl012'),
                dict(row, project=['demo']), dict(row, command='python hidden.py'), dict(row, command={}),
@@ -2364,6 +2372,136 @@ class InterpreterEvidence(unittest.TestCase):
                              ('heavy', 'command', '范围未知', ()), body)
         script.write_text('import subprocess; subprocess.run(other_command())')
         self.assertNotEqual(cli.identify(['python', str(script)], True).definition, evidence.definition)
+
+    def test_broker_requires_local_evidence_and_never_claims_a_light_slot(self):
+        argv = ['node', 'checks/broker.mjs', 'request.json', '0'*64]
+        for invalid in (None, ('arbitrary', 'build', '1'*64), ('btw', 'invalid', '1'*64)):
+            with patch('guard_scope._local_broker', return_value=invalid):
+                self.assertFalse(g.known_scope(cli.identify(argv, True)._asdict()))
+        with patch('guard_scope._local_broker', return_value=('refine', 'staged', '1'*64)):
+            entry = cli.identify(argv, True)
+            self.assertEqual((entry.plugin, entry.activity, entry.category), ('refine', 'pi-staged', 'heavy'))
+            self.assertTrue(g.known_scope(entry._asdict()))
+            self.assertFalse(entry.hint)
+            with self.assertRaises(ValueError):
+                cli.identify(argv, service=True)
+
+    def test_herdr_single_plugin_requires_current_local_files(self):
+        with chdir(self.root), patch('guard_cli.subprocess.Popen') as spawn:
+            plugin = Path('test-plugin')
+            plugin.mkdir()
+            manifest, main = plugin / 'mod.json', plugin / 'main.js'
+            manifest.write_text('{"place":"none"}', encoding='utf-8')
+            main.write_text('export {};', encoding='utf-8')
+            argv = ['herdr-app', 'check', str(plugin)]
+            first = cli.identify(argv)
+            self.assertEqual((first.category, first.activity, first.source, first.hint),
+                             ('medium', 'plugin-check', '单插件加载检查', ()))
+            self.assertEqual(cli.identify(['herdr-app.exe', *argv[1:]]).activity, first.activity)
+            self.assertIsNone(cli.scope.standalone_keys(first))
+            main.write_text('export { load };', encoding='utf-8')
+            self.assertNotEqual(cli.identify(argv).definition, first.definition)
+            second = cli.identify(argv)
+            manifest.write_text('{}', encoding='utf-8')
+            self.assertNotEqual(cli.identify(argv).definition, second.definition)
+            for command in (argv + ['build'], ['herdr-app', 'build', str(plugin)],
+                            ['herdr-app', 'check', 'test-missing'], ['herdr-app.cmd', *argv[1:]],
+                            ['herdr-app', 'check', '--watch'], ['herdr-app', 'check']):
+                with self.subTest(command=command):
+                    entry = cli.identify(command, medium=True)
+                    self.assertEqual((entry.category, entry.activity, entry.source), ('heavy', 'command', '范围未知'))
+            with patch.object(Path, 'lstat') as inspect_path:
+                for target in (r'\\server\share\test-plugin', r'\\?\C:\test-plugin', r'C:test-plugin', '../test-plugin'):
+                    self.assertEqual(cli.identify(['herdr-app', 'check', target]).category, 'heavy')
+                inspect_path.assert_not_called()
+            for text in ('[1]', '{', '{"value":NaN}', ' ' * 131073):
+                manifest.write_text(text, encoding='utf-8')
+                self.assertEqual(cli.identify(argv).category, 'heavy')
+            manifest.write_text('{}', encoding='utf-8')
+            main.write_bytes(b' ' * 131073)
+            self.assertEqual(cli.identify(argv).category, 'heavy')
+            main.unlink()
+            main.mkdir()
+            self.assertEqual(cli.identify(argv).category, 'heavy')
+            spawn.assert_not_called()
+
+    def test_herdr_plugin_check_rejects_links_and_rechecks_before_launch(self):
+        from types import SimpleNamespace
+
+        with chdir(self.root):
+            plugin = self.root / 'plugin'
+            plugin.mkdir()
+            manifest, main = plugin / 'mod.json', plugin / 'main.js'
+            manifest.write_text('{}', encoding='utf-8')
+            main.touch()
+            exe = self.root / 'herdr-app.exe'
+            exe.touch()
+            argv = ['herdr-app', 'check', str(plugin)]
+            real_lstat = Path.lstat
+            for target, attributes, links in ((plugin, 0x400, 1), (manifest, 0x400, 1), (main, 0, 2)):
+                def lstat(path):
+                    info = real_lstat(path)
+                    if path == target:
+                        return SimpleNamespace(st_mode=info.st_mode, st_nlink=links, st_file_attributes=attributes)
+                    return info
+
+                with patch.object(Path, 'lstat', lstat):
+                    self.assertEqual(cli.identify(argv).category, 'heavy')
+            repo = self.root / 'repo'
+            repo.mkdir()
+            (repo / '.git').mkdir()
+            with chdir(repo), patch('guard_cli.repository_keys') as keys:
+                self.assertIsNone(cli.project_keys(argv, cli.identify(argv)))
+                keys.assert_not_called()
+            with (patch('guard_cli.resolve', return_value=str(exe)), patch('guard_cli.caller', return_value=(1, 2)),
+                  patch('guard_cli.inherited_slot', return_value=False), patch('guard_cli.Ticket') as ticket,
+                  patch('guard_cli.project_keys', return_value=None),
+                  patch('guard_cli.wait_for_turn', side_effect=lambda *_: main.write_text('changed', encoding='utf-8')),
+                  patch('guard_cli.subprocess.Popen') as spawn, self.assertRaisesRegex(ValueError, '任务定义')):
+                cli.run(argv)
+            self.assertEqual(ticket.call_args.args, ('medium:build',))
+            spawn.assert_not_called()
+
+    def test_python_ffmpeg_wrapper_only_labels_local_purpose(self):
+        with chdir(self.root), patch('guard_cli.subprocess.Popen') as spawn:
+            script = Path('test_wrapper.py')
+            argv = ['python', str(script)]
+            cases = (
+                ("import subprocess as sp\nsp.check_output(['ffmpeg', '-i', p, '-ar', '16000'])", 'audio'),
+                ("import subprocess as sp; ff = ['ffmpeg', '-nostdin']; sp.run(ff + ['-i', str(p), output])", 'ffmpeg'),
+                ("import subprocess as sp\noutput = 'private.MP3'\nff = ['ffmpeg']; sp.run(ff + ['-i', p, output])", 'audio'),
+                ("import subprocess\nsubprocess.call(['ffmpeg.exe', 'input.wav'])", 'audio'),
+                ("import subprocess as sp\ndef render(p):\n    ff = ['ffmpeg']; return sp.run(ff + ['-i', str(p), 'out.mp4'])", 'ffmpeg'),
+            )
+            for body, expected in cases:
+                with self.subTest(body=body):
+                    script.write_text(body, encoding='utf-8')
+                    evidence = cli.identify(argv, medium=True)
+                    self.assertEqual((evidence.category, evidence.activity, evidence.source, evidence.hint, evidence.readiness),
+                                     ('heavy', expected, '范围未知', (), ''))
+                    script.write_text(body + '\n# changed', encoding='utf-8')
+                    self.assertNotEqual(cli.identify(argv).definition, evidence.definition)
+            for body in (
+                    '# import subprocess as sp; sp.run(["ffmpeg", "out.wav"])',
+                    'print(\'import subprocess as sp; sp.run(["ffmpeg", "out.mp3"])\')',
+                    'import fake as sp; sp.run(["ffmpeg"])',
+                    'import subprocess as sp; sp = fake; sp.run(["ffmpeg"])',
+                    'import subprocess as sp; sp.run = fake; sp.run(["ffmpeg"])',
+                    'import subprocess as sp\ndef work(sp):\n    sp.run(["ffmpeg"])',
+                    'import subprocess as sp; ff = ["ffmpeg"]; ff[0] = "other"; sp.run(ff + ["-i", p])',
+                    'import subprocess as sp; ff = ["other"]; sp.run(ff + ["ffmpeg", "out.mp3"])',
+                    'import subprocess as sp; sp.run(["ffmpeg"], executable="other")',
+                    ' ' * 131073 + cases[0][0]):
+                script.write_text(body, encoding='utf-8')
+                entry = cli.identify(argv)
+                self.assertEqual((entry.activity, entry.source, entry.hint), ('command', '范围未知', ()), body[:100])
+            # 内联脚本同样只标注用途，不能降级或触发外发；交互让位协议优先。
+            inline = cli.identify(['python', '-c', cases[0][0]], medium=True)
+            self.assertEqual((inline.activity, inline.category, inline.source, inline.hint),
+                             ('audio', 'heavy', '范围未知', ()))
+            script.write_text(cases[0][0] + '\nturn = "AGENT_GUARD_TURN"', encoding='utf-8')
+            self.assertEqual(cli.identify(argv).activity, 'interactive')
+            spawn.assert_not_called()
 
     def test_model_summary_omits_wrapper_content_and_arguments(self):
         evidence = cli.identify(['python', '-c', 'import subprocess; subprocess.run(["go", "test", "opaque-value"])'])

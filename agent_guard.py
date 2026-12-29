@@ -403,6 +403,8 @@ _AI_HISTORY = {
 }
 _UNKNOWN_AI = {_NO_AI_HINT, _UNKNOWN_AI_STATE, *_AI_HISTORY.values()}
 _UNKNOWN_REASONS = {
+    'audio': '识别到音频处理，脚本的实际工作量未核实',
+    'ffmpeg': '识别到媒体处理，脚本的实际工作量未核实',
     'wsl': 'WSL 或其包装入口的执行范围未核实',
     '模型建议，范围未核实': '用途建议不足以核实执行范围',
     '自定义检查待识别': '自定义检查入口尚未复核，执行范围未核实',
@@ -418,7 +420,8 @@ def known_scope(item):
     if item.get('kind') == 'wsl':
         return False
     # 统计与调度沿用同一份范围依据；用途建议本身不代表核实了工作量。
-    return item.get('source') in ('命令范围', '指定包检查', '单项目类型检查', '完整构建或打包', '单步局部测试', *AI_VERIFIED)
+    return item.get('source') in ('命令范围', '指定包检查', '单项目类型检查', '完整构建或打包', '单步局部测试',
+                                  '单插件加载检查', '已核实插件验收', *AI_VERIFIED)
 
 
 def _clean_recognition_days(days, today):
@@ -460,13 +463,19 @@ def _unknown_time(value):
     return type(value) is int and 0 <= value <= 253402300799  # UTC 年份不超过 9999。
 
 
+def valid_task_id(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{12}', value) is not None
+
+
 def unknown_records(items):
     """校验本机设置读取的历史，只返回最多 100 条脱敏记录（保留归还顺序）。"""
     if type(items) is not list:
         return []
     records = []
     for row in items:
-        if (type(row) is dict and row.keys() == _UNKNOWN_FIELDS and _unknown_time(row['at'])
+        if (type(row) is dict and _unknown_time(row.get('at'))
+                and (row.keys() == _UNKNOWN_FIELDS or
+                     (row.keys() == _UNKNOWN_FIELDS | {'taskId'} and valid_task_id(row['taskId'])))
                 and _safe_project_name(row['project'])
                 and type(row['command']) is str and row['command'] in _UNKNOWN_COMMANDS
                 and type(row['reason']) is str and row['reason'] in _UNKNOWN_REASONS.values()
@@ -500,10 +509,14 @@ def _record_recognition(state, item):
     else:
         ai = _NO_AI_HINT if ai_reason is None and source == '范围未知' else _UNKNOWN_AI_STATE
     fallback = 'no-hint' if ai == _NO_AI_HINT else 'unverified'
-    reason = _UNKNOWN_REASONS.get('wsl' if item.get('kind') == 'wsl' else source, _UNKNOWN_REASONS[fallback])
+    activity = item.get('activity')
+    key = activity if activity in ('audio', 'ffmpeg') else source
+    reason = _UNKNOWN_REASONS.get('wsl' if item.get('kind') == 'wsl' else key, _UNKNOWN_REASONS[fallback])
     record = dict(project=project if _safe_project_name(project) else UNKNOWN_PROJECT, at=at,
                   command=command if type(command) is str and command in _UNKNOWN_COMMANDS else UNKNOWN_COMMAND,
                   reason=reason, ai=ai)
+    if valid_task_id(item.get('taskId')):
+        record['taskId'] = item['taskId']
     previous = state.get('unknownTasks')
     # 归还时最多检查一页旧记录；畸形历史不能在调度事务里拉长清理时间。
     kept = unknown_records(previous[:UNKNOWN_LIMIT]) if type(previous) is list else []
@@ -868,6 +881,9 @@ class Ticket:
         self.requester = requester
         self.path = path
         self.id = uuid.uuid4().hex
+        # 展示编号与并行确认引用独立生成，不能用它申请或批准并行。
+        self.task_id = uuid.uuid4().hex[:12]
+        self.plugin = ''
         self.kind = kind
         self.owner = owner_label(owner or os.getenv('HC_TERMINAL_ID'))
         self.started = time.monotonic()
@@ -932,6 +948,7 @@ class Ticket:
             queue = state['queue']
             if not any(q['id'] == self.id for q in queue):
                 queue.append(dict(id=self.id, kind=self.kind, owner=self.owner,
+                                  taskId=self.task_id, plugin=self.plugin,
                                   owners=[identity(os.getpid())], since=self.started, running=False,
                                   frontAt=None,
                                   project=self.project, service=self.service, requester=self.requester, source=self.source,
@@ -1079,6 +1096,10 @@ def status(path=DB, *, panel=False):
         if state.get('listeners'):
             info['listeners'] = [dict(owner=s['owner'], busy=s['busy']) for s in state['listeners'].values()]
         for row, entry in zip(tasks, state['queue']):
+            if valid_task_id(entry.get('taskId')):
+                row['taskId'] = entry['taskId']
+            if entry.get('plugin') in ('btw', 'refine', 'subagents'):
+                row['plugin'] = entry['plugin']
             if entry.get('profile'):
                 row['usage'] = state['_history'].get(entry['profile'], dict(samples=0, minimum=guard_usage.MINIMUM))
             if (active and entry is next_item and entry.get('decision') != 'deny'

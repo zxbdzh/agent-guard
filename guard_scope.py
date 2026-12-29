@@ -1,4 +1,6 @@
 """只读、定长的目标证据。始终以真实执行目录解析；不调用 Shell 或项目工具。"""
+import ast
+from collections import Counter
 import ctypes
 import hashlib
 import json
@@ -24,6 +26,7 @@ class Scope(NamedTuple):
     hint: tuple = ()
     readiness: str = ''
     wrapped: tuple = ()
+    plugin: str = ''
 
 
 def _unique(pairs):
@@ -137,19 +140,24 @@ def intent(tool, call):
             return 'infer'
 
 
-def local_file(name):
+def _local_path(name):
     path = Path(name)
     parts = path.parts[bool(path.anchor):]
-    if (len(name) > 4096 or name.startswith(('//', '\\\\')) or (path.anchor and not path.is_absolute())
+    if (not name or len(name) > 4096 or name.startswith(('//', '\\\\')) or (path.anchor and not path.is_absolute())
             or (os.name != 'nt' and '\\' in name) or name.endswith(('/', '\\', '/.', '\\.'))
             or any(p.rstrip(' .') != p or re.search(r'[<>:"|?*\x00-\x1f]', p) or PureWindowsPath(p).is_reserved()
                    for p in parts)):
-        raise ValueError('脚本路径不明确')
+        raise ValueError('路径不明确')
     if not path.is_absolute():
         path = Path.cwd() / path
     if os.name == 'nt' and (not re.fullmatch(r'[a-zA-Z]:\\', path.anchor)
                             or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3):
-        raise ValueError('脚本不在本机固定磁盘')
+        raise ValueError('路径不在本机固定磁盘')
+    return path
+
+
+def local_file(name):
+    path = _local_path(name)
     # 逐级从盘根检查，不先 resolve，避免主动跟随链接或挂载点。
     for directory in reversed(path.parents):
         info = directory.lstat()
@@ -162,17 +170,47 @@ def local_file(name):
     return path, info
 
 
-def _read_script(name):
+def _read_local_bytes(name):
     path, info = local_file(name)
     if info.st_size > 131072:
-        raise ValueError('脚本不是定长普通文件')
+        raise ValueError('超出定长读取范围')
     with path.open('rb') as stream:
         if not os.path.samestat(info, os.fstat(stream.fileno())):
-            raise ValueError('脚本发生变更')
+            raise ValueError('文件发生变更')
         raw = stream.read(131073)
-    if len(raw) > 131072 or b'\0' in raw:
+    if len(raw) > 131072:
+        raise ValueError('超出定长读取范围')
+    return raw
+
+
+def _read_script(name):
+    raw = _read_local_bytes(name)
+    if b'\0' in raw:
         raise ValueError('脚本不是定长 UTF-8 文本')
     return raw.decode('utf-8-sig'), hashlib.sha256(raw).hexdigest()
+
+
+def _non_json_constant(value):
+    raise ValueError('清单包含非 JSON 常量')
+
+
+def plugin_check(argv):
+    unknown = Scope('heavy', 'command', '范围未知', digest(argv))
+    if (Path(argv[0]).name.lower() not in ('herdr-app', 'herdr-app.exe')
+            or len(argv) != 3 or argv[1] != 'check' or argv[2].startswith(('-', '@'))):
+        return unknown
+    try:
+        if os.path.dirname(argv[0]):
+            local_file(argv[0])
+        target = _local_path(argv[2])
+        manifest, stamp = _read_script(str(target / 'mod.json'))
+        if not isinstance(json.loads(manifest, object_pairs_hook=_unique, parse_constant=_non_json_constant), dict):
+            return unknown
+        main = _read_local_bytes(str(target / 'main.js'))
+    except (OSError, ValueError, RuntimeError):
+        return unknown
+    definition = digest([unknown.definition, os.path.normcase(str(target)), stamp, hashlib.sha256(main).hexdigest()])
+    return Scope('medium', 'plugin-check', '单插件加载检查', definition)
 
 
 def _invocation_signal(tool, option):
@@ -199,7 +237,6 @@ def _array_signal(content):
     # 只解析简单的 Python 包装器。单次赋值必须在调用之前，不能有其他代码改写命令。
     if len(content) > 4096:
         return None
-    import ast
     try:
         body = ast.parse(content).body
     except (SyntaxError, ValueError, RecursionError):
@@ -219,6 +256,89 @@ def _array_signal(content):
         return None
     entry = parts[0].value.lower().removesuffix('.exe').removesuffix('.cmd')
     return _invocation_signal(entry, parts[1].value if len(parts) > 1 else '')
+
+
+def _python_media(content):
+    if 'ffmpeg' not in content.lower():
+        return None
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    nodes = list(ast.walk(tree))
+    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    bindings, reads, assignments = Counter(), Counter(), {}
+    for node in nodes:
+        match node:
+            case ast.alias(name='*'):
+                return None
+            case ast.alias(name=name, asname=alias):
+                bindings[alias or name.split('.')[0]] += 1
+            case ast.Name(id=name, ctx=ast.Load()):
+                reads[name] += 1
+            case (ast.Name(id=name) | ast.arg(arg=name) | ast.ExceptHandler(name=name) | ast.MatchAs(name=name)
+                  | ast.MatchStar(name=name) | ast.MatchMapping(rest=name) | ast.FunctionDef(name=name)
+                  | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name)):
+                bindings[name] += 1
+            case ast.Assign(targets=[ast.Name(id=name)], value=value):
+                assignments[name] = node, value
+    imports = {name.asname or name.name: stmt for stmt in tree.body if isinstance(stmt, ast.Import)
+               for name in stmt.names if name.name == 'subprocess'}
+    # 唯一绑定且只读模块属性，排除重赋值、参数遮蔽及直接替换 subprocess 方法。
+    attrs = Counter(node.value.id for node in nodes if isinstance(node, ast.Attribute)
+                    and isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name))
+
+    def earlier(stmt, node):
+        owner = parents[stmt]
+        while node in parents and parents[node] is not owner:
+            node = parents[node]
+        return (stmt in getattr(owner, 'body', ()) and node in owner.body
+                and (stmt.lineno, stmt.col_offset) < (node.lineno, node.col_offset))
+
+    commands = []
+    for node in nodes:
+        match node:
+            case ast.Call(func=ast.Attribute(value=ast.Name(id=alias), attr=method), args=[command], keywords=options):
+                if (alias in imports and bindings[alias] == 1 and attrs[alias] == reads[alias]
+                        and method in ('run', 'call', 'Popen', 'check_call', 'check_output') and earlier(imports[alias], node)
+                        and all(opt.arg not in (None, 'executable') and (opt.arg != 'shell'
+                                or isinstance(opt.value, ast.Constant) and opt.value.value is False) for opt in options)):
+                    commands.append(command)
+    prefix_reads = Counter(left.id for command in commands if isinstance(command, ast.BinOp)
+                           and isinstance(command.op, ast.Add) and isinstance(left := command.left, ast.Name)
+                           and isinstance(command.right, (ast.List, ast.Tuple)))
+
+    def fixed(name):
+        binding = assignments.get(name.id)
+        if binding and bindings[name.id] == 1 and earlier(binding[0], name):
+            return binding[1]
+        return name
+
+    def literal(node):
+        if isinstance(node, ast.Name):
+            node = fixed(node)
+        return node.value.lower() if isinstance(node, ast.Constant) and isinstance(node.value, str) else ''
+
+    media = None
+    for command in commands:
+        if isinstance(command, ast.BinOp) and isinstance(command.op, ast.Add):
+            left, right = command.left, command.right
+            if (not isinstance(left, ast.Name) or prefix_reads[left.id] != reads[left.id]
+                    or not isinstance(prefix := fixed(left), (ast.List, ast.Tuple))
+                    or type(prefix) is not type(right) or not all(literal(p) for p in prefix.elts)):
+                continue
+            parts = prefix.elts + right.elts
+        elif isinstance(command, (ast.List, ast.Tuple)):
+            parts = command.elts
+        else:
+            continue
+        if parts and isinstance(parts[0], ast.Constant) and PureWindowsPath(literal(parts[0])).name in ('ffmpeg', 'ffmpeg.exe'):
+            media = 'ffmpeg'
+            args = list(map(literal, parts[1:]))
+            if any(arg.endswith(('.wav', '.mp3')) or re.fullmatch(r'-(?:ar|ac|af|acodec|sample_fmt|(?:c|codec|b|filter):a)(?::[\w:]+)?', arg)
+                   for arg in args):
+                return 'audio'
+    return media
 
 
 def _script_signal(tool, content, forwarded, legacy):
@@ -267,7 +387,7 @@ def _script_signal(tool, content, forwarded, legacy):
         return _array_signal(content)
 
 
-def script_hint(tool, args, base):
+def script_hint(tool, args, base, *, media_only=False):
     # 只越过不改入口的选项；不展开模块、预加载、编码命令或响应文件。
     flags = INTERPRETER_FLAGS[tool]
     offset = 0
@@ -315,6 +435,10 @@ def script_hint(tool, args, base):
             legacy = not forwarded
             local_entry = not forwarded and not Path(args[0]).anchor and '..' not in Path(args[0]).parts
     except (OSError, ValueError, RuntimeError):
+        return base
+    if tool in PYTHONS and not (direct and 'AGENT_GUARD_TURN' in content) and (media := _python_media(content)):
+        return Scope('heavy', media, '范围未知', digest([base.definition, stamp]))
+    if media_only:
         return base
     if tool in POWERSHELL:
         wrapped = _powershell_wsl(content, base, stamp)
@@ -535,6 +659,32 @@ def _powershell_wsl(content, base, stamp):
                          digest([base.definition, stamp, nested.definition]), nested.hint)
     return None
 
+def _local_broker(argv):
+    # 仅使用安装目录里的本机核验器。不得从待检查项目导入同名模块。
+    adapter = Path(__file__).resolve().with_name('guard_local_broker.py')
+    if not adapter.is_file() or adapter.is_symlink():
+        return None
+    import guard_local_broker
+    if Path(guard_local_broker.__file__).resolve() == adapter:
+        return guard_local_broker.inspect(argv)
+
+
+def broker_scope(argv):
+    # 文件名本身不证明用途。范围核实失败时仍是未知重任务，不把请求交给模型。
+    unknown = Scope('heavy', 'command', '范围未知', digest(argv))
+    try:
+        result = _local_broker(argv)
+        if not result:
+            return unknown
+        plugin, stage, stamp = result
+        if (plugin not in ('btw', 'refine', 'subagents') or stage not in ('build', 'staged', 'active', 'rollback')
+                or not isinstance(stamp, str) or not re.fullmatch('[0-9a-f]{64}', stamp)):
+            return unknown
+    except (ImportError, OSError, TypeError, ValueError, RuntimeError, OverflowError):
+        return unknown
+    return Scope('heavy', 'pi-' + stage, '已核实插件验收', digest([unknown.definition, stamp]), plugin=plugin)
+
+
 def inspect(argv, category, activity):
     """普通命令沿用 CLI 判定；只把能独立核对的包装命令作为单项目检查。"""
     tool = Path(argv[0]).stem.lower()
@@ -553,6 +703,8 @@ def inspect(argv, category, activity):
         return base
     if tool in SCRIPTS and category == 'heavy' and activity == 'command':
         return script_hint(tool, args, base)
+    if tool in PYTHONS and category != 'service':
+        return script_hint(tool, args, base, media_only=True)
     manager = tool in MANAGERS
     # 简写也会执行项目脚本，不能比 run 入口少检查一次前后置任务。
     if manager and args and args[0].lower() in (*SERVER_NAMES, 'test', 'lint', 'check', 'typecheck', 'type-check'):

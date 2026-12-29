@@ -178,7 +178,7 @@ def wait_for_turn(ticket, parent, child=None):
             if ticket.requester:
                 print('[agent-guard] 本申请 ' + ticket.id + '，仅在 status 出现 pairWith 或 groupWith 时可由原 Agent 询问并行',
                       file=sys.stderr, flush=True)
-            print(f'[agent-guard] 排队：{why}', file=sys.stderr, flush=True)
+            print(f'[agent-guard] #{ticket.task_id} 排队：{why}', file=sys.stderr, flush=True)
             announced = True
         if not reminded and time.monotonic() - ticket.started >= NOTICE:
             print(f'[agent-guard] 等待已满 5 分钟：{why}。已保留位置，可先做独立工作。', file=sys.stderr, flush=True)
@@ -387,6 +387,14 @@ def activity(argv, group):
 
 def identify(argv, medium=False, service=False):
     tool = Path(argv[0]).stem.lower() if argv else ''
+    if tool == 'node' and len(argv) >= 2 and Path(argv[1]).parts[-2:] == ('checks', 'broker.mjs'):
+        if service:
+            raise ValueError('插件验收不能当作服务启动')
+        return scope.broker_scope(argv)
+    if tool == 'herdr-app':
+        if service:
+            raise ValueError('插件加载检查不是常驻服务，请按普通任务执行')
+        return scope.plugin_check(argv)
     if service and tool in scope.MANAGERS:
         # 和 --medium 共用脚本核对，另允许名称自定义、有就绪信号的单步脚本。
         group = workload(argv, True, False)
@@ -502,6 +510,9 @@ def project_keys(argv, evidence=None, *, label=None):
     if evidence and evidence.wrapped:
         # 单步脚本已逐字核对且没有切换目录，按真实测试目标检查项目边界，而不是按临时目录。
         argv = evidence.wrapped
+    if evidence and evidence.plugin:
+        # 请求文件在验收工作区外；只有核验器已绑定本机工作区时才采用该仓库的冲突键。
+        argv = argv[:1]
     if Path(argv[0]).stem.lower() == 'wsl' or (evidence and evidence.hint[:1] == ('wsl',)):
         # 只用发起仓库维护同项目排队顺序。Linux 路径不能证明执行范围或获得并行资格。
         argv = argv[:1]
@@ -576,6 +587,10 @@ def target_state(argv, evidence=None):
         return target, directory.st_ino, head, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 def run(argv, medium=False, service=False):
+    # PATH 也能把无后缀命令解析为 .cmd/.com；只有实际直启的 .exe 进入单插件检查。
+    resolved = resolve(argv[0]) if argv and Path(argv[0]).name.lower() in ('herdr-app', 'herdr-app.exe') else None
+    if resolved:
+        argv = [resolved, *argv[1:]]
     evidence = identify(argv, medium, service)
     group = evidence.category
     if medium and group == 'heavy' and not evidence.readiness:
@@ -587,10 +602,12 @@ def run(argv, medium=False, service=False):
     kind, args, env = plan(argv, os.environ)
     if evidence.hint[:1] == ('wsl',):
         kind = 'wsl'
-    args[0] = resolve(args[0])
+    args[0] = resolved or resolve(args[0])
     validate(args)
     slot = env.get('AGENT_GUARD_RUNNING')
     if slot and inherited_slot(slot, medium):
+        if evidence.activity == 'plugin-check' and identify(argv, requested_medium, service) != evidence:
+            raise ValueError('插件检查目标已变化，核实后重新申请')
         print('[agent-guard] 复用外层任务名额和 CPU 配额', file=sys.stderr, flush=True)
         return subprocess.call(args, env=env)
     parent = caller()
@@ -607,6 +624,7 @@ def run(argv, medium=False, service=False):
                     service=group == 'service', requester=requester(parent=True) if project and evidence.activity != 'dev-build' else None,
                     project_name=project_label[0] if project_label else None, command=command_label(argv) if unknown else None)
     ticket.source = evidence.source
+    ticket.plugin = evidence.plugin
     # 外部守护进程和长期服务无法按单个作业归因；工作区、入口或任务定义改变后不借用旧样本。
     if ((project or evidence.hint) and group != 'service' and evidence.activity not in ('dev-build', 'dev') and evidence.source != '范围未知'
             and kind != 'gradle' and Path(argv[0]).stem.lower() not in ('dotnet', 'msbuild')):
@@ -639,6 +657,7 @@ def run(argv, medium=False, service=False):
             raise ValueError('重新排队期间项目、入口或发起进程变化，请重新启动任务')
         if interactive and not verify():
             raise ValueError('等待期间脚本或项目已变化，未恢复执行')
+        print(f'[agent-guard] #{next_ticket.task_id} 已重新放行', file=sys.stderr, flush=True)
 
     child = job = session = ready_file = wsl = None
     try:
@@ -655,7 +674,9 @@ def run(argv, medium=False, service=False):
             raise ValueError('排队期间发起进程或执行入口已变化，核实任务后再运行')
         job, rate = cap_job(ticket.id)
         env['AGENT_GUARD_RUNNING'] = ticket.id
-        print(f'[agent-guard] 已放行 {kind}，新进程树 CPU 上限 {rate/100:g}%', file=sys.stderr, flush=True)
+        detail = f'{evidence.plugin} {evidence.activity}' if evidence.plugin else evidence.activity
+        print(f'[agent-guard] #{ticket.task_id} 已放行 {kind} · {detail}，新进程树 CPU 上限 {rate/100:g}%',
+              file=sys.stderr, flush=True)
         if evidence.activity == 'dev-build':
             session = tempfile.TemporaryDirectory(prefix='agent-guard-', ignore_cleanup_errors=True)
             if not guard_mygo.prepare(args, env, Path(session.name)):
@@ -706,7 +727,10 @@ def main(args):
         if rest[:1] != ['--']:
             raise ValueError('请用 -- 分隔程序和参数')
         evidence = identify(rest[1:], flags == ['--medium'], flags == ['--service'])
-        print(json.dumps(dict(category=evidence.category, activity=evidence.activity)))
+        result = dict(category=evidence.category, activity=evidence.activity)
+        if evidence.plugin:
+            result['plugin'] = evidence.plugin
+        print(json.dumps(result))
         return 0
     if args in (['status'], ['status', '--panel']):
         print(json.dumps(status(panel=len(args) > 1), ensure_ascii=False))
