@@ -350,11 +350,8 @@ def workload(argv, medium, service):
             return 'medium'
         return 'heavy'
     runner = args
-    if tool in ('python','python3','py'):
-        while runner and runner[0] in ('-b','-u','-x','-xutf8'):
-            if runner[0] == '-x' and runner[1:2] != ['utf8']:
-                break
-            runner = runner[2:] if runner[0] == '-x' else runner[1:]
+    if tool in scope.PYTHONS:
+        runner = [a.lower() for a in scope.interpreter_args(tool, argv[1:])]
     if tool in ('python','python3','py') and runner[:2] == ['-m','unittest']:
         targets = [a for a in runner[2:] if a not in ('-q','-v','--verbose','--quiet','-f','--failfast')]
         scoped = targets and all(re.fullmatch(r'(?:\w+\.)*test_\w+(?:\.\w+)*', t) for t in targets)
@@ -489,15 +486,7 @@ def command_label(argv):
     tool = {'python3': 'python', 'py': 'python', 'powershell': 'pwsh', 'gradlew': 'gradle'}.get(tool, tool)
     if tool not in UNKNOWN_COMMAND_ACTIONS:
         return UNKNOWN_COMMAND
-    offset = 1
-    while offset < len(argv):
-        if argv[offset] in scope.INTERPRETER_FLAGS.get(tool, ()):
-            offset += 1
-        elif tool == 'python' and argv[offset:offset+2] == ['-X', 'utf8']:
-            offset += 2
-        else:
-            break
-    args = argv[offset:]
+    args = scope.interpreter_args(tool, argv[1:])
     action = args[0] if args else ''
     if tool == 'python' and args[:1] == ['-m'] and len(args) >= 2:
         action = '-m ' + args[1]

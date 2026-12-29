@@ -9,9 +9,11 @@ from pathlib import Path, PureWindowsPath
 import re
 import stat
 import subprocess
+import sys
 from typing import NamedTuple
 import threading
 import time
+import tomllib
 
 
 def digest(value):
@@ -378,6 +380,28 @@ def _array_signal(content):
     return _invocation_signal(entry, parts[1].value if len(parts) > 1 else '')
 
 
+def _writes_archive(content):
+    # 带脚本参数时只作本地用途判断。区分读取已有 ZIP 和创建或追加归档。
+    if 'ZipFile' not in content and 'make_archive' not in content:
+        return False
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    modules = {a.asname or a.name: a.name for n in tree.body if isinstance(n, ast.Import) for a in n.names}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute) or not isinstance(node.func.value, ast.Name):
+            continue
+        call = modules.get(node.func.value.id), node.func.attr
+        if call == ('shutil', 'make_archive'):
+            return True
+        if call == ('zipfile', 'ZipFile'):
+            mode = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == 'mode'), None)
+            if isinstance(mode, ast.Constant) and mode.value in ('w', 'x', 'a'):
+                return True
+    return False
+
+
 def _python_media(content):
     if not any(word in content.lower() for word in ('ffmpeg', 'wave', 'pil', 'soundfile')):
         return None
@@ -621,13 +645,88 @@ def _wrapped_test(tool, script, content, definition):
         return None
 
 
-def script_hint(tool, args, base, *, media_only=False):
+def _local_media(script, content):
+    # 只取入口同目录内的静态导入，最多两层、四次读取；不查包目录，也不导入用户代码。
+    entry = Path(script).absolute()
+    seen, stamps = {entry}, []
+    pending = [(content, 0)]
+    for source, depth in pending:
+        try:
+            statements = ast.parse(source).body
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        for stmt in statements:
+            if isinstance(stmt, ast.ImportFrom) and not stmt.level:
+                names = [stmt.module]
+            elif isinstance(stmt, ast.Import):
+                names = [alias.name for alias in stmt.names]
+            else:
+                continue
+            for name in names:
+                if not name or not name.isidentifier() or name in sys.stdlib_module_names:
+                    continue
+                path = entry.with_name(name + '.py')
+                if path in seen:
+                    continue
+                if len(seen) >= 5:
+                    return None, stamps
+                seen.add(path)
+                try:
+                    module, stamp = _read_script(str(path))
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                stamps.append(stamp)
+                media = _python_media(module)
+                if media:
+                    return media, stamps
+                if depth == 0:
+                    pending.append((module, 1))
+    return None, stamps
+
+
+def _batch_validation(script, content):
+    # 只标用途，不执行 JS，也不把循环的次数当作实际文件数或并行依据。
+    if len(content) > 16384 or 'for' not in content:
+        return None
+    imported = re.search(r'''(?m)^\s*import\s*\{\s*((?:check|validate|verify|assert)\w*)\s*\}\s*'''
+                         r'''from\s*['"]\./([\w./-]+\.[cm]?js)['"]''', content)
+    loop = re.search(r'\bfor\s*\(', content)
+    if not imported or not loop or imported.end() > loop.start():
+        return None
+    name, relative = imported.groups()
+    path = Path(relative)
+    if path.anchor or '..' in path.parts or len(path.parts) > 6:
+        return None
+    header = re.compile(r'''for\s*\(\s*const\s+\w+\s+of\s+\[([^\]\r\n]{1,256})\]\s*\)\s*\{?\s*''')
+    pos, targets = loop.start(), 1
+    for _ in range(2):
+        match = header.match(content, pos)
+        if not match:
+            break
+        values = match[1].split(',')
+        if not all(re.fullmatch(r'''\s*(['"])[\w.-]{0,40}\1\s*''', v) for v in values):
+            return None
+        targets *= len(values)
+        pos = match.end()
+    if not 2 <= targets <= 32 or not re.match(r'(?:const\s+[\w{}, ]+\s*=\s*)?await\s+' + re.escape(name) + r'\s*\(', content[pos:]):
+        return None
+    try:
+        helper, stamp = _read_script(str(Path(script).absolute().parent / path))
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if (re.search(r'\bexport\s+(?:async\s+)?function\s+' + re.escape(name) + r'\s*\(', helper)
+            and re.search(r'\bthrow\s+new\s+\w+|\bassert\s*[(.]', helper)):
+        return stamp
+
+
+def interpreter_args(tool, args):
     # 只越过不改入口的选项；不展开模块、预加载、编码命令或响应文件。
-    flags = INTERPRETER_FLAGS[tool]
+    flags = INTERPRETER_FLAGS.get(tool, ())
     offset = 0
     while offset < len(args):
         flag = args[offset].lower() if tool in POWERSHELL else args[offset]
-        if flag in flags:
+        # Python 区分 -I（隔离）和 -i（交互）；不能按小写归一化或跨越 -m、-c。
+        if flag in flags or (tool in PYTHONS and re.fullmatch(r'-[IBuEs]{1,8}', flag)):
             offset += 1
         elif tool in PYTHONS and tuple(args[offset:offset + 2]) == ('-X', 'utf8'):
             offset += 2
@@ -636,7 +735,12 @@ def script_hint(tool, args, base, *, media_only=False):
             offset += 2
         else:
             break
-    args = args[offset:]
+    return args[offset:]
+
+
+def script_hint(tool, args, base, *, media_only=False):
+    original = args
+    args = interpreter_args(tool, args)
     direct = len(args) == 1 and not args[0].startswith('-')
     if tool == 'node' and args[:1] == ['--watch']:
         args = args[1:]
@@ -672,6 +776,8 @@ def script_hint(tool, args, base, *, media_only=False):
         return base
     if tool in PYTHONS and not (direct and 'AGENT_GUARD_TURN' in content) and (media := _python_media(content)):
         return Scope('heavy', media, '范围未知', digest([base.definition, stamp]), metered=True)
+    if tool in PYTHONS and forwarded and entry != '-c' and _writes_archive(content):
+        return Scope('heavy', 'package', '脚本打包', digest([base.definition, stamp]), metered=True)
     if media_only:
         return base
     if tool in POWERSHELL:
@@ -691,6 +797,16 @@ def script_hint(tool, args, base, *, media_only=False):
         checked = _wrapped_test(tool, args[0], content, digest([base.definition, stamp]))
         if checked:
             return checked
+    if direct and tool == 'node':
+        validator = _batch_validation(args[0], content)
+        if validator:
+            return Scope('heavy', 'check', '多目标验收', digest([base.definition, stamp, validator]), metered=True)
+    if direct and tool in PYTHONS and not os.getenv('PYTHONSAFEPATH') and not any('I' in f for f in original[:-1]):
+        media, dependencies = _local_media(args[0], content)
+        if dependencies:
+            stamp = digest([stamp, dependencies])
+        if media:
+            return Scope('heavy', media, '范围未知', digest([base.definition, stamp]), metered=True)
     call = _script_signal(tool, content, forwarded, legacy)
     if call:
         purpose = INFER_SIGNALS[call] if call in INFER_SIGNALS else SIGNALS[call][0]
@@ -943,6 +1059,59 @@ def _tool_stamp(entry, tool):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _ruff_config(target, configs):
+    # 只读项目内预定位置；没找到时不能排除用户级配置自动改写文件。
+    for folder in target.parents:
+        if not folder.is_relative_to(Path.cwd()):
+            break
+        for filename in ('.ruff.toml', 'ruff.toml', 'pyproject.toml'):
+            config = folder / filename
+            if not config.is_file():
+                continue
+            if config not in configs:
+                if len(configs) >= 8:
+                    raise ValueError('配置过多')
+                content, stamp = _read_script(str(config))
+                data = tomllib.loads(content)
+                if filename == 'pyproject.toml':
+                    table = data.get('tool', {})
+                    data = table.get('ruff') if isinstance(table, dict) else None
+                configs[config] = data, stamp
+            data, stamp = configs[config]
+            if data is None:
+                continue
+            if (not isinstance(data, dict) or any(k in data for k in ('extend', 'cache-dir', 'output-file'))
+                    or any(data.get(k, False) is not False for k in ('fix', 'fix-only', 'unsafe-fixes'))):
+                raise ValueError('检查可能写入或继承其他配置')
+            return (str(config), stamp)
+    raise ValueError('未核实 Ruff 配置')
+
+
+def _ruff_check(args, base):
+    unknown = base._replace(category='heavy', activity='check', source='Ruff 目标待核实')
+    flags = {'--isolated', '--no-cache', '--no-fix', '-q', '--quiet'}
+    names = [arg for arg in args if arg not in flags]
+    if not 1 <= len(names) <= 8 or os.getenv('RUFF_CACHE_DIR'):
+        return unknown
+    try:
+        stamps, configs = [], {}
+        here = Path.cwd()
+        for name in names:
+            if not re.fullmatch(r'(?![-@])[\w./\\: -]{1,512}\.pyi?', name):
+                return unknown
+            try:
+                target = _ts_input(name, here)
+                _, info = local_file(str(target))
+            except FileNotFoundError:
+                return unknown._replace(source='Ruff 目标不存在')
+            stamps.append((info.st_ino, info.st_size, info.st_mtime_ns))
+            if '--isolated' not in args:
+                stamps.append(_ruff_config(target, configs))
+        return Scope('medium', 'check', '指定文件检查', digest([base.definition, stamps]))
+    except (OSError, ValueError, RuntimeError, OverflowError):
+        return unknown
+
+
 def _file_check(words, definition):
     """只认列明的文件，不执行工具、不展开目录或脚本。包脚本也走同一条规则。"""
     if not words:
@@ -994,6 +1163,66 @@ def _file_check(words, definition):
                  digest([definition, stamp, files]))
 
 
+def _package_chain(tool, script, scripts, definition):
+    # 只分解短小的字面 && 链；不调用 shell，不展开通配符，最多跟一层同管理器脚本。
+    if len(script) > 1024:
+        raise ValueError('脚本过长')
+    steps = script.split('&&')
+    if not 2 <= len(steps) <= 4:
+        raise ValueError('步骤过多')
+    actions, stamps = [], [definition]
+    count = 0
+    heavy = False
+    for step in steps:
+        step = step.strip(' ')
+        nested = re.fullmatch(re.escape(tool) + r' +run +([\w][\w:-]*)', step)
+        if nested:
+            name = nested[1]
+            if any(k + name in scripts for k in ('pre', 'post')):
+                raise ValueError('嵌套脚本有附加步骤')
+            if re.search(r'(^|:)(build|pack|package|dist|publish|release|e2e|test:all)(:|$)', name, re.I):
+                heavy = True  # 嵌套入口不能比相同的直接调用更轻。
+            step = scripts.get(name)
+        if not isinstance(step, str) or not re.fullmatch(r'[a-zA-Z0-9_.* /-]{1,256}', step):
+            raise ValueError('非字面步骤')
+        words = step.split()
+        if tuple(words) in BUILDS or tuple(words) in PACKS:
+            action = 'build' if tuple(words) in BUILDS else 'package'
+            heavy = True
+        elif tuple(words) in (('tsc', '--noEmit'), ('vue-tsc', '--noEmit')):
+            stamps.append(_single_config('tsconfig.json'))
+            action = 'check'
+        elif (nested and len(words) == 2 and words[0] == 'node'
+              and re.fullmatch(r'(?!-)[\w./-]+\.[cm]?[jt]s', words[1])):
+            path = _ts_input(words[1], Path.cwd())
+            content, stamp = _read_script(str(path))
+            call = _script_signal('node', content, [], True)
+            action = INFER_SIGNALS.get(call) or SIGNALS.get(call, (None,))[0]
+            if action not in ('build', 'package'):
+                raise ValueError('嵌套入口用途不明')
+            stamps.append(stamp)
+            heavy = True
+        elif re.fullmatch(r'node (?:--experimental-vm-modules )?--test (?:--test-force-exit )?[\w./-]+/\*\.test\.[cm]?[jt]s', step):
+            # 通配测试只核对目录前缀，保留重任务及独跑保护。
+            _ts_input(words[-1], Path.cwd(), pattern=True)
+            action, heavy = 'test', True
+        else:
+            checked = _file_check(words, definition)
+            if not checked:
+                raise ValueError('有未核实步骤')
+            action = checked.activity
+            stamps.append(checked.definition)
+            count += len(words) - 1
+            heavy |= checked.category == 'heavy'
+        actions.append(action)
+    # 测试比只读检查更重，不能用最后一步覆盖前面的打包或构建。
+    action = next(a for a in ('package', 'build', 'test', 'check') if a in actions)
+    if heavy or count > 8 or actions.count('test') > 1:
+        source = '多步构建与测试' if action == 'build' and 'test' in actions else '多步脚本'
+        return Scope('heavy', action, source, digest(stamps), metered=True)
+    return Scope('medium', action, '指定文件测试' if action == 'test' else '指定文件检查', digest(stamps))
+
+
 def inspect(argv, category, activity):
     """普通命令沿用 CLI 判定；只把能独立核对的包装命令作为单项目检查。"""
     tool = Path(argv[0]).stem.lower()
@@ -1002,6 +1231,14 @@ def inspect(argv, category, activity):
     if category == 'medium' and tool in ('go', 'cargo') and activity == 'command':
         source = '指定包检查'
     base = Scope(category, activity, source, digest(argv))
+    runner = interpreter_args(tool, args) if tool in PYTHONS else args
+    if tool == 'ruff' or (tool in PYTHONS and runner[:2] == ['-m', 'ruff']):
+        command = runner if tool == 'ruff' else runner[2:]
+        if category == 'service':
+            raise ValueError('Ruff 不能按常驻服务放行')
+        if command[:1] == ['check']:
+            return _ruff_check(command[1:], base)
+        return Scope('heavy', 'command', '范围未知', base.definition)
     if category != 'service' and (tool in ('eslint', 'prettier') or (tool == 'node' and args and
             (args[0] == '--experimental-vm-modules' or Path(args[0]).name.lower() in ('eslint.js', 'prettier.cjs')))):
         try:
@@ -1054,6 +1291,8 @@ def inspect(argv, category, activity):
             if any(k + name in scripts for k in ('pre', 'post')):
                 raise ValueError('还有其他步骤')
             script = scripts.get(name)
+            if isinstance(script, str) and '&&' in script:
+                return _package_chain(tool, script, scripts, digest([argv, stamps]))
             if not isinstance(script, str) or not re.fullmatch(r'[a-zA-Z0-9_. /-]{1,256}', script):
                 raise ValueError('非单条静态调用')
             words = script.split()

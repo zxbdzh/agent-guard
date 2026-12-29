@@ -768,6 +768,148 @@ class Admission(unittest.TestCase):
             self.assertEqual((unproven.activity, unproven.category, unproven.source, unproven.hint),
                              ('check', 'heavy', '范围未知', ()))
 
+    def test_next_ruff_explicit_files_and_python_flags(self):
+        with chdir(self.db.parent):
+            Path('src').mkdir()
+            Path('src/one.py').write_text('pass')
+            Path('pyproject.toml').write_text('[tool.ruff]')
+            for exe in (['ruff'], ['python', '-IB', '-m', 'ruff'], ['py', '-uB', '-X', 'utf8', '-m', 'ruff']):
+                cmd = [*exe, 'check', 'src/one.py']
+                result = cli.identify(cmd)
+                self.assertEqual((result.category, result.activity, result.source), ('medium', 'check', '指定文件检查'))
+                self.assertTrue(g.known_scope(result._asdict()))
+                self.assertEqual(cli.command_label(cmd), 'ruff check' if exe == ['ruff'] else 'python -m ruff')
+                for flag in ('--fix', '--fix-only', '--watch', '--output-file=out', '--config=x', '--unsafe-fixes'):
+                    bad = cli.identify([*cmd, flag], True)
+                    self.assertEqual(bad.category, 'heavy')
+                    self.assertFalse(g.known_scope(bad._asdict()))
+                for target in ('notfound.py', '.', 'src', '../other.py', '*.py', '@list'):
+                    bad = cli.identify([*cmd[:-1], target], True)
+                    self.assertEqual((bad.category, bad.activity), ('heavy', 'check'))
+                    self.assertFalse(g.known_scope(bad._asdict()))
+            missing = cli.identify(['python','-m','ruff','check','src/notfound.py'])
+            self.assertIn('不存在', g.recognition_reason(missing._asdict(), True))
+            state = {}
+            g._record_recognition(state, dict(kind='build', activity='check', source=missing.source,
+                                              admittedAt=1700000000, historyCommand='python -m ruff'))
+            row = g.unknown_records(state['unknownTasks'])[0]
+            self.assertEqual(row['command'], 'python -m ruff')
+            self.assertIn('不存在', row['reason'])
+            self.assertNotIn('notfound', str(row))
+            Path('ruff.toml').write_text('fix = true')
+            self.assertEqual(cli.identify(['ruff', 'check', 'src/one.py']).category, 'heavy')
+            self.assertEqual(cli.identify(['ruff','check','--isolated','--no-cache','src/one.py']).category, 'medium')
+            Path('ruff.toml').write_text('line-length = 90')
+            before = cli.identify(['ruff','check','src/one.py'])
+            self.assertEqual(before.category, 'medium')
+            Path('ruff.toml').write_text('line-length = 80')
+            self.assertNotEqual(before.definition, cli.identify(['ruff','check','src/one.py']).definition)
+
+    def test_next_python_combined_flags_preserve_arguments_and_archive_protection(self):
+        with chdir(self.db.parent):
+            file = Path('release.py')
+            file.write_text("import zipfile\nwith zipfile.ZipFile(output, 'w') as archive: pass")
+            for flags in (['-IB'], ['-BIu'], ['-I', '-B', '-Xutf8']):
+                cmd = ['python', *flags, 'release.py', '--output', 'dir']
+                entry = cli.identify(cmd, True)
+                self.assertEqual((entry.category, entry.activity), ('heavy', 'package'))
+                self.assertEqual(cli.command_label(cmd), 'python <脚本>.py')
+                self.assertEqual(cli.plan(cmd, {})[1], cmd)
+                self.assertIsNone(cli.project_keys(cmd, entry))
+                self.assertFalse(g.known_scope(entry._asdict()))
+            for flag in ('-iB', '-cB', '-mB', '-Xfoo', '--'):
+                entry = cli.identify(['python', flag, 'release.py', '--output', 'dir'])
+                self.assertFalse(entry.hint, flag)
+            file.write_text('print("zipfile.ZipFile(output)")')
+            self.assertEqual(cli.identify(['python','-IB','release.py','--output','dir']).activity, 'command')
+
+    def test_next_package_chain_uses_heaviest_step_and_rechecks_nested_entry(self):
+        with chdir(self.db.parent):
+            Path('tests').mkdir()
+            Path('tests/one.test.ts').write_text('')
+            Path('src.js').write_text('')
+            build = Path('build.ts')
+            build.write_text("import {build} from 'esbuild'; build({entryPoints:['src.js']})")
+            def probe(body, sub='node build.ts', **scripts):
+                Path('package.json').write_text(json.dumps({'scripts': {'test':body, 'build':sub, **scripts}}))
+                return cli.identify(['npm','test'], True)
+            chain = 'npm run build && node --experimental-vm-modules --test --test-force-exit tests/*.test.ts'
+            initial = probe(chain)
+            self.assertEqual((initial.category, initial.activity, initial.source), ('heavy','build','多步构建与测试'))
+            self.assertFalse(g.known_scope(initial._asdict()))
+            self.assertFalse(initial.hint)
+            build.write_text("import {build} from 'esbuild'; build({entryPoints:['other.js']})")
+            self.assertNotEqual(initial.definition, probe(chain).definition)
+            self.assertEqual(probe('node --test tests/one.test.ts && vite build').activity, 'build')
+            self.assertEqual(probe('vite build && electron-builder --win').activity, 'package')
+            small = probe('eslint src.js && prettier --check src.js')
+            self.assertEqual((small.category, small.activity), ('medium', 'check'))
+            self.assertTrue(g.known_scope(small._asdict()))
+            Path('tsconfig.json').write_text('{}')
+            self.assertEqual(probe('tsc --noEmit && eslint src.js').category, 'medium')
+            self.assertEqual(probe('npm run build && eslint src.js', sub='eslint src.js').category, 'heavy')
+            for item in (probe(chain, prebuild='other'), probe(chain, posttest='other'),
+                         probe(chain, sub='npm run test'), probe(chain, sub='node ../other.ts'),
+                         probe('eslint src.js && node unknown.js'), probe('eslint src.js || prettier --check src.js'),
+                         probe('eslint src.js && prettier --write src.js'), probe('eslint src.js && cd other'),
+                         probe('eslint src.js && eslint ../other.js'), probe('eslint src.js && eslint $FILES'),
+                         probe(' && '.join(['eslint src.js'] * 6))):
+                self.assertEqual((item.category, item.source, item.readiness), ('heavy','范围未知',''))
+                self.assertFalse(item.hint)
+
+    def test_next_local_media_imports_are_bounded_and_never_executed(self):
+        root = self.db.parent
+        entry, helper, leaf = (root / name for name in ('entry.py','helper.py','leaf.py'))
+        body = 'import wave\nwave.open(dest)\nraise RuntimeError()'
+        entry.write_text('from helper import *\nrender()')
+        helper.write_text(body)
+        cmd = ['python', '-X', 'utf8', '-B', '-u', str(entry)]
+        with patch.dict(os.environ, PYTHONSAFEPATH=''):
+            first = cli.identify(cmd)
+            self.assertEqual((first.category, first.activity, first.hint), ('heavy','audio',()))
+            self.assertFalse(g.known_scope(first._asdict()))
+            self.assertTrue(first.metered)
+            helper.write_text(body + '\n# changed')
+            self.assertNotEqual(cli.identify(cmd).definition, first.definition)
+            self.assertEqual(cli.identify(['python','-IB',str(entry)]).activity, 'command')
+            self.assertEqual(cli.identify(['python','-c',entry.read_text()]).activity, 'command')
+            helper.write_text('import leaf\nimport entry')
+            leaf.write_text('from PIL import Image\nImage.open(src)')
+            self.assertEqual(cli.identify(cmd).activity, 'image')
+            leaf.write_text('import deeper')
+            (root / 'deeper.py').write_text(body)
+            self.assertEqual(cli.identify(cmd).activity, 'command')
+            helper.write_text(body)
+            (root / 'second.py').hardlink_to(helper)
+            self.assertEqual(cli.identify(cmd).activity, 'command')
+            entry.write_text('import a,b,c,d,e,f,g,h,i,j')
+            with patch('guard_scope._read_script', wraps=cli.scope._read_script) as reads:
+                self.assertEqual(cli.identify(cmd).activity, 'command')
+                self.assertLessEqual(reads.call_count, 5)
+
+    def test_next_batch_validation_requires_literal_loops_and_local_export(self):
+        root = self.db.parent
+        driver, helper = root / 'driver.mjs', root / 'verify.mjs'
+        body = ("import {checkBundle} from './verify.mjs'\n"
+                "for (const cpu of ['x','y']) for(const variant of ['', '-check']) {\n"
+                "  const result = await checkBundle(cpu + variant);\n}")
+        driver.write_text(body)
+        helper.write_text('export async function checkBundle(dir) { if (!await readFile(dir)) throw new Error() }')
+        argv = ['node', str(driver)]
+        result = cli.identify(argv, True)
+        self.assertEqual((result.category, result.activity, result.source), ('heavy','check','多目标验收'))
+        self.assertFalse(result.hint or result.readiness or result.wrapped)
+        self.assertFalse(g.known_scope(result._asdict()))
+        helper.write_text(helper.read_text() + '\n// change')
+        self.assertNotEqual(cli.identify(argv).definition, result.definition)
+        for invalid in (body.replace('./verify','../verify'), body.replace("['x','y']", 'getTargets()'),
+                        body.replace('await checkBundle','await runOther'), body.replace('./verify', './missing')):
+            driver.write_text(invalid)
+            self.assertNotEqual(cli.identify(argv).source, '多目标验收')
+        driver.write_text(body)
+        helper.write_text('export function different() { throw new Error() }')
+        self.assertNotEqual(cli.identify(argv).source, '多目标验收')
+
     def test_scoped_tools_only_accept_explicit_local_files(self):
         with chdir(self.db.parent):
             for name in ('one.js', 'two.ts', 'a.test.mjs', 'b.test.mjs', 'node_modules/eslint/bin/eslint.js',

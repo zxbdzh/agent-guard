@@ -443,7 +443,8 @@ UNKNOWN_PROJECT = '项目未核实'
 UNKNOWN_COMMAND = '命令未识别'
 UNKNOWN_LIMIT = 100
 UNKNOWN_COMMAND_ACTIONS = {
-    'python': ('<脚本>.py', '-m pytest', '-m unittest'), 'node': ('<脚本>.js', '--test'),
+    'python': ('<脚本>.py', '-m pytest', '-m unittest', '-m ruff'), 'node': ('<脚本>.js', '--test'),
+    'ruff': ('check',),
     'pwsh': ('<脚本>.ps1',), 'cmd': (), 'bash': (), 'sh': (), 'wsl': (),
     **dict.fromkeys(('npm', 'pnpm', 'yarn', 'bun'), ('run', 'exec', 'test')),
     'npx': (), 'go': ('build', 'test', 'vet', 'run', 'tool mygo dev'),
@@ -476,6 +477,12 @@ _UNKNOWN_REASONS = {
     'ffmpeg': '识别到媒体处理，脚本的实际工作量未核实',
     'wsl': 'WSL 或其包装入口的执行范围未核实',
     'Git 钩子待核实': 'Git 提交可能执行钩子，工作量未核实',
+    '多步构建与测试': '识别到构建和测试，按重任务单跑',
+    '多步脚本': '识别到串联操作，按最重步骤单跑',
+    'Ruff 目标待核实': '识别到 Ruff 检查，文件、参数或配置未核实',
+    'Ruff 目标不存在': '识别到 Ruff 检查，但指定的目标文件不存在',
+    '脚本打包': '识别到压缩包写入，输出范围未核实',
+    '多目标验收': '识别到本地验收函数和多个目标，未核实全部执行范围',
     '模型建议，范围未核实': '用途建议不足以核实执行范围',
     '自定义检查待识别': '自定义检查入口尚未复核，执行范围未核实',
     '自定义构建待识别': '自定义构建入口尚未复核，执行范围未核实',
@@ -577,7 +584,9 @@ def _record_recognition(state, item):
     if type(ai_reason) is str:
         ai = _AI_HISTORY.get(ai_reason, _UNKNOWN_AI_STATE)
     else:
-        ai = _NO_AI_HINT if ai_reason is None and source == '范围未知' else _UNKNOWN_AI_STATE
+        local_only = source in ('范围未知', '多步构建与测试', '多步脚本', '脚本打包', '多目标验收',
+                                'Ruff 目标待核实', 'Ruff 目标不存在', 'Git 钩子待核实')
+        ai = _NO_AI_HINT if ai_reason is None and local_only else _UNKNOWN_AI_STATE
     fallback = 'no-hint' if ai == _NO_AI_HINT else 'unverified'
     activity = item.get('activity')
     key = activity if activity in ('audio', 'image', 'ffmpeg') else source
@@ -654,7 +663,8 @@ def recognition_reason(item, unknown):
     if item.get('aiReason'):
         return item['aiReason']
     if unknown:
-        return '无可安全发送的操作线索'
+        return (_UNKNOWN_REASONS.get(item.get('activity')) or _UNKNOWN_REASONS.get(item.get('source'))
+                or '无可安全发送的操作线索')
     return '启动或独占任务，无需识别' if category(item) in ('exclusive', 'service') else '本地规则已判定'
 
 
