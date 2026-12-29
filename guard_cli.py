@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -413,8 +414,49 @@ def activity(argv, group):
     return 'command'
 
 
+def git_scope(argv):
+    # 只查询 Git 自己解析的钩子目录；不执行钩子、提交命令或阅读提交消息。
+    args = argv[1:]
+    stamp = scope.digest(argv)
+    unknown = scope.Scope('heavy', 'command', '范围未知', stamp)
+    if not args or argv[0].lower() not in ('git', 'git.exe'):
+        return unknown
+    readonly = {'status': {'--short', '-s', '--porcelain', '--branch', '-b'},
+                'diff': {'--check', '--stat', '--name-only', '--cached', '--staged'}}
+    if args[0] in readonly and args[1:] and all(a in readonly[args[0]] for a in args[1:]):
+        return scope.Scope('medium', 'git-read', '已核实 Git 操作', stamp)
+    if args[0] != 'commit':
+        return unknown
+    guarded = scope.Scope('heavy', 'git-commit', 'Git 钩子待核实', stamp)
+    if any(os.getenv(k) for k in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE')):
+        return guarded
+    try:
+        git = [resolve('git'), '--no-optional-locks']
+        result = subprocess.check_output([*git, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks'],
+                                         timeout=4, stderr=subprocess.DEVNULL).decode().strip()
+        if not Path(result).is_absolute():
+            return guarded
+        directory = scope._local_path(result)
+        for parent in [*reversed(directory.parents), directory]:
+            if not parent.is_dir() or parent.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return guarded
+        # 自定义钩子目录内除示例外的条目也保守处理，不按可执行位猜测 Windows 行为。
+        if any(not item.name.endswith('.sample') for item in directory.iterdir()):
+            return guarded
+        configured = subprocess.run([*git, 'config', '--get-regexp', r'^hook\.'], timeout=4, capture_output=True)
+        if configured.returncode != 1:
+            return guarded
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return guarded
+    return scope.Scope('heavy', 'git-commit', '已核实 Git 操作', scope.digest([stamp, result]))
+
+
 def identify(argv, medium=False, service=False):
     tool = Path(argv[0]).stem.lower() if argv else ''
+    if tool == 'git':
+        if service:
+            raise ValueError('Git 命令不是常驻服务')
+        return git_scope(argv)
     if tool == 'node' and len(argv) >= 2 and Path(argv[1]).parts[-2:] == ('checks', 'broker.mjs'):
         if service:
             raise ValueError('插件验收不能当作服务启动')
@@ -536,8 +578,15 @@ def repository_keys(directory):
 
 def project_keys(argv, evidence=None, *, label=None):
     if evidence and evidence.wrapped:
-        # 单步脚本已逐字核对且没有切换目录，按真实测试目标检查项目边界，而不是按临时目录。
+        # 固定测试包装器按已核实的输入项目检查冲突，不把临时启动脚本当作另一个仓库。
         argv = evidence.wrapped
+    if evidence and evidence.activity == 'git-commit' and argv[1:3] == ['commit', '-F'] and argv[4:5] == ['--']:
+        # 消息文件只作输入，不代表 Git 工作树；仍核对 -- 之后的实际路径。
+        try:
+            scope.local_file(argv[3])
+        except (ValueError, OSError):
+            return None
+        argv = [argv[0], *argv[4:]]
     if evidence and evidence.plugin:
         # 请求文件在验收工作区外；只有核验器已绑定本机工作区时才采用该仓库的冲突键。
         argv = argv[:1]
@@ -668,8 +717,9 @@ def run(argv, medium=False, service=False):
         ticket.profile = scope.digest(['startup', project, str(Path.cwd()), evidence.definition,
                                        executable.st_mtime_ns, str(target), head.hex() if head else None])
     # 外部守护进程的运行用量不能按单个作业归因。
-    elif ((project or evidence.hint) and group != 'service' and evidence.activity not in ('dev-build', 'dev')
-            and evidence.source != '范围未知'
+    # 版本确定但用途未知的脚本也学习峰值；预算只能更保守，不赋予项目身份或并行资格。
+    elif ((evidence.metered or ((project or evidence.hint) and evidence.source != '范围未知'))
+            and group != 'service' and evidence.activity not in ('dev-build', 'dev', 'interactive', 'git-commit')
             and kind != 'gradle' and Path(argv[0]).stem.lower() not in ('dotnet', 'msbuild')):
         ticket.profile = scope.digest([project, str(Path.cwd()), evidence.activity, evidence.definition,
                                        executable.st_mtime_ns, str(target), head.hex() if head else None])

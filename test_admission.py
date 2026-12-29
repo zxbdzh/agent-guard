@@ -459,6 +459,44 @@ class Admission(unittest.TestCase):
                             'pwsh -NoProfile -Command private.ps1', 'python -B private.py extra'):
                 self.assertFalse(cli.identify(command.split()).hint)
 
+    def test_signal_features_are_fixed_and_do_not_grant_scope(self):
+        with chdir(self.db.parent):
+            script = Path('private.mjs')
+            script.write_text("import {build} from 'esbuild'; await build({entryPoints: ['private.ts']}); "
+                              "fs.writeFileSync('private.js', process.argv[1])")
+            entry = cli.identify(['node', str(script)])
+            self.assertEqual((entry.activity, entry.category, entry.hint), ('build', 'heavy', ('node', 'esbuild', 'bundle')))
+            self.assertFalse(g.known_scope(entry._asdict()))
+            sent = []
+            def suggest(data, timeout):
+                sent.append(data)
+                return {'candidate':'single-check'}
+            with patch('guard_scope.threading.Thread') as thread:
+                review = cli.scope.Review(entry, lambda: True, suggest)
+                review.start('peer')
+                thread.call_args.kwargs['target']()
+                self.assertFalse(review.result())
+                self.assertEqual(sent[0]['features'], ['writes', 'arguments', 'entryPoints'])
+                self.assertNotIn('private', str(sent))
+                forged = cli.scope.Review(entry._replace(features=('private-file',)), lambda: True, suggest)
+                forged.start('peer')
+                self.assertFalse(forged.result())
+                thread.assert_called_once()
+            script.write_text('const value = process.argv[1]')
+            self.assertFalse(cli.identify(['node', str(script)]).hint)
+
+    def test_signal_media_stays_local_and_serial(self):
+        script = self.db.parent / 'work.py'
+        for body, expected in [('import wave\nwave.open(dest)', 'audio'),
+                               ('import soundfile as sf\nsf.write(dest, samples, rate)', 'audio'),
+                               ('from PIL import Image\nImage.open(src)', 'image'),
+                               ('# import wave\nprint("wave.open()")', 'command')]:
+            script.write_text(body)
+            result = cli.identify(['python', '-B', str(script), 'input', 'output'])
+            self.assertEqual((result.activity, result.category, result.hint), (expected, 'heavy', ()))
+            self.assertTrue(result.metered)
+            self.assertFalse(g.known_scope(result._asdict()))
+
     def test_script_signals_are_bounded_and_cannot_authorize_a_release(self):
         with chdir(self.db.parent):
             script = Path('private.mjs')
@@ -730,6 +768,101 @@ class Admission(unittest.TestCase):
             self.assertEqual((unproven.activity, unproven.category, unproven.source, unproven.hint),
                              ('check', 'heavy', '范围未知', ()))
 
+    def test_scoped_tools_only_accept_explicit_local_files(self):
+        with chdir(self.db.parent):
+            for name in ('one.js', 'two.ts', 'a.test.mjs', 'b.test.mjs', 'node_modules/eslint/bin/eslint.js',
+                         'node_modules/prettier/bin/prettier.cjs'):
+                Path(name).parent.mkdir(exist_ok=True, parents=True)
+                Path(name).write_text('')
+            for cmd in ('eslint one.js two.ts', 'prettier --check one.js', 'node node_modules/eslint/bin/eslint.js one.js',
+                        'node node_modules/prettier/bin/prettier.cjs --check two.ts'):
+                e = cli.identify(cmd.split())
+                self.assertEqual((e.category, e.activity), ('medium', 'check'), cmd)
+                self.assertTrue(g.known_scope(e._asdict()))
+            for cmd in ('eslint --fix one.js', 'eslint --cache one.js', 'eslint .', 'eslint ../one.js',
+                        'prettier --write one.js', 'prettier one.js', 'eslint --output-file result one.js',
+                        'node fake/eslint.js one.js', 'eslint one.js missing.js'):
+                self.assertEqual(cli.identify(cmd.split(), True).category, 'heavy', cmd)
+            self.assertEqual(cli.identify('node --experimental-vm-modules --test a.test.mjs'.split()).category, 'medium')
+            for cmd in ('node --test --watch a.test.mjs', 'node --test --test-reporter-destination=out a.test.mjs'):
+                self.assertEqual(cli.identify(cmd.split(), True).category, 'heavy', cmd)
+
+    def test_scoped_tools_pnpm_only_accepts_same_package_in_local_store(self):
+        import stat
+        from types import SimpleNamespace
+        with chdir(self.db.parent):
+            package = Path.cwd() / 'node_modules/eslint'
+            store = package.parent / '.pnpm/eslint@9/node_modules/eslint'
+            package.mkdir(parents=True)
+            (store / 'bin').mkdir(parents=True)
+            tool = store / 'bin/eslint.js'
+            tool.write_text('first')
+            (store / 'linked.js').hardlink_to(tool)
+            Path('source.js').write_text('')
+            argv = ['node', './node_modules/eslint/bin/eslint.js', 'source.js']
+            original = Path.lstat
+            def lstat(p):
+                if p == package:
+                    return SimpleNamespace(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                return original(p)
+            with patch.object(Path, 'lstat', lstat), patch('os.readlink', return_value=str(store)) as link:
+                initial = cli.identify(argv)
+                self.assertEqual(initial.category, 'medium')
+                tool.write_text('second')
+                self.assertNotEqual(cli.identify(argv).definition, initial.definition)
+                for target in (store.parent / 'other', Path.cwd().parent / 'eslint'):
+                    link.return_value = str(target)
+                    self.assertEqual(cli.identify(argv).category, 'heavy')
+
+    def test_scoped_tools_package_targets_and_hooks(self):
+        with chdir(self.db.parent):
+            for f in ('a.mjs','b.mjs'):
+                Path(f).write_text('')
+            config = Path('tsconfig.json')
+            config.write_text('{"compilerOptions":{"noEmit":true}}')
+            manifest = Path('package.json')
+            def probe(body, name='test', extra=None):
+                manifest.write_text(json.dumps({'scripts': {name: body, **(extra or {})}}))
+                return cli.identify(['bun', 'run', name], True)
+            self.assertEqual(probe('prettier --check a.mjs', 'lint').activity, 'check')
+            self.assertEqual(probe('tsc -p tsconfig.json', 'typecheck').category, 'medium')
+            config.write_text('{"compilerOptions":{"noEmit":true,"incremental":true}}')
+            self.assertEqual(probe('tsc -p tsconfig.json', 'typecheck').category, 'heavy')
+            self.assertEqual(probe('node --test a.mjs').category, 'medium')
+            many = probe('node --test a.mjs b.mjs')
+            self.assertEqual((many.activity, many.category), ('test', 'heavy'))
+            self.assertTrue(g.known_scope(many._asdict()))
+            npm = cli.identify(['npm', 'test'])
+            self.assertEqual((npm.activity, npm.category, npm.source), ('test', 'heavy', many.source))
+            for body in ('node --test *.mjs', 'node --test ../a.mjs', 'node --test a.mjs && node other.js',
+                         'node --test a.mjs --watch', 'eslint --fix a.mjs'):
+                self.assertFalse(g.known_scope(probe(body)._asdict()), body)
+            self.assertFalse(g.known_scope(probe('node --test a.mjs', extra={'posttest':'other'})._asdict()))
+            with patch.dict(os.environ, NODE_OPTIONS='--require other'):
+                self.assertFalse(g.known_scope(probe('node --test a.mjs')._asdict()))
+
+    def test_scoped_tools_git_commit_never_pairs_or_executes_hooks(self):
+        import subprocess
+        with chdir(self.db.parent):
+            git = cli.resolve('git')
+            subprocess.run([git, 'init', '-q'], check=True)
+            hooks = Path('custom-hooks')
+            hooks.mkdir()
+            subprocess.run([git, 'config', 'core.hooksPath', 'custom-hooks'], check=True)
+            cmd = ['git', 'commit', '-m', 'private']
+            clean = cli.identify(cmd, True)
+            self.assertEqual((clean.category, clean.activity), ('heavy', 'git-commit'))
+            self.assertTrue(g.known_scope(clean._asdict()))
+            self.assertEqual(cli.command_label(cmd), 'git commit')
+            (hooks / 'pre-commit').write_text('#!/bin/sh\ntouch should-not-run')
+            guarded = cli.identify(cmd, True)
+            self.assertFalse(g.known_scope(guarded._asdict()))
+            self.assertNotEqual(guarded, clean)
+            self.assertFalse(Path('should-not-run').exists())
+            self.assertIn('Git', g.conflict(dict(kind='build', activity='git-commit'), dict(kind='medium:go')))
+            self.assertEqual(cli.identify(['git', 'status', '--short']).category, 'medium')
+            self.assertEqual(cli.identify(['git', 'diff', '--output=file']).category, 'heavy')
+
     def test_single_config_checks_need_evidence_not_a_script_label(self):
         command = ['npm.cmd', 'run', 'check']
         with chdir(self.db.parent), patch('guard_cli.subprocess.Popen') as spawn:
@@ -815,6 +948,98 @@ class Admission(unittest.TestCase):
             self.assertNotEqual(keys[0], other[0])
             self.assertTrue(set(keys).intersection(other))
             self.assertIsNone(cli.project_keys(['node', '--test', '../src/smoke.test.js']))
+
+    def test_metered_wrapper_recovers_target_not_scratch_directory(self):
+        root = self.db.parent
+        repo = root / 'repo'
+        (repo / '.git').mkdir(parents=True)
+        for name in ('one.test.mjs', 'test_one.py'):
+            (repo / name).write_text('')
+        cases = [('python', 'run.py', 'import pytest\nraise SystemExit(pytest.main(["test_one.py"]))'),
+                 ('node', 'run.cjs', 'const {execFileSync} = require("node:child_process");\n'
+                  'execFileSync(process.execPath, ["--test", "one.test.mjs"]);')]
+        with chdir(repo), patch('guard_cli.repository_keys', return_value=['real']):
+            for tool, name, body in cases:
+                script = root / name
+                argv = [tool, str(script)]
+                script.write_text(body)
+                entry = cli.identify(argv)
+                self.assertEqual((entry.activity, entry.category), ('test', 'medium'))
+                self.assertEqual(cli.project_keys(argv, entry), ['real'])
+                self.assertFalse(entry.hint)
+                for changed in (body + '\nother()', body.replace('one.', '../one.'),
+                                body.replace('one.', 'missing.'), body.replace('one.', '*/one.')):
+                    script.write_text(changed)
+                    self.assertEqual(cli.identify(argv).category, 'heavy', changed)
+                script.write_text(body)
+                self.assertEqual(cli.identify([*argv, '--watch']).category, 'heavy')
+                with patch.dict(os.environ, NODE_OPTIONS='--require unknown', PYTEST_ADDOPTS='--collect-only'):
+                    self.assertEqual(cli.identify(argv).category, 'heavy')
+
+    def test_metered_isolated_pytest_needs_project_inputs_and_private_output(self):
+        repo = self.db.parent / 'repo'
+        (repo / '.git').mkdir(parents=True)
+        (repo / 'test_one.py').write_text('')
+        (repo / 'pyproject.toml').write_text('[tool.pytest.ini_options]')
+        script = self.db.parent / 'wrapper.py'
+        argv = ['python', str(script)]
+        body = ("from pathlib import Path\nimport os\nimport sys\nimport pytest\n"
+                "scratch = Path(__file__).resolve().parent\nroot = Path(" + repr(str(repo)) + ")\n"
+                "os.chdir(scratch)\nargs = sys.argv[1:] or [str(root / 'test_one.py') + '::test_one']\n"
+                "raise SystemExit(pytest.main(['-c', str(root / 'pyproject.toml'), '--basetemp', "
+                "str(scratch / f'run-{os.getpid()}'), '-q', *args]))")
+        with chdir(repo), patch('guard_cli.repository_keys', return_value=['real']):
+            script.write_text(body)
+            first = cli.identify(argv)
+            self.assertEqual((first.category, first.activity, first.source), ('heavy','test','指定文件测试'))
+            self.assertEqual(cli.project_keys(argv, first), ['real'])
+            (repo / 'pyproject.toml').write_text('')
+            self.assertNotEqual(first.definition, cli.identify(argv).definition)
+            self.assertFalse(cli.identify([*argv, 'other.py']).wrapped)
+            for changed in (body.replace('test_one.py', '../other.py'), body.replace('scratch /', 'root /'),
+                            body.replace('run-{os.getpid()}', 'shared'), body.replace('os.chdir(scratch)', 'other()'),
+                            body.replace('sys.argv[1:]', 'extra()'), body.replace('pyproject.toml', '../other.toml')):
+                script.write_text(changed)
+                result = cli.identify(argv)
+                self.assertFalse(result.wrapped)
+                self.assertFalse(g.known_scope(result._asdict()))
+
+    def test_metered_opaque_script_history_is_versioned_and_never_authorizes_parallelism(self):
+        script = self.db.parent / 'work.py'
+        argv = [sys.executable, str(script)]
+        seen = []
+        def capture(ticket, parent):
+            seen.append(ticket)
+            raise InterruptedError
+        with (patch('guard_cli.caller', return_value=self.sender), patch('guard_cli.inherited_slot', return_value=False),
+              patch('guard_cli.project_keys', return_value=None), patch('guard_cli.workspace', return_value=(Path.cwd().stat(),None)),
+              patch('guard_cli.wait_for_turn', side_effect=capture), patch.object(g.Ticket, 'close')):
+            for body in ('run_task()', 'run_task()', 'other_task()'):
+                script.write_text(body)
+                with self.assertRaises(InterruptedError):
+                    cli.run(argv)
+        a, b, c = seen
+        self.assertTrue(a.profile)
+        self.assertEqual(a.profile, b.profile)
+        self.assertNotEqual(a.profile, c.profile)
+        self.assertNotIn('work.py', a.profile)
+        self.assertIsNone(a.project)
+        self.assertFalse(g.known_scope(vars(a)))
+        self.adaptive_samples()
+        self.free = 11
+        heavy = self.ticket(None, 'build')
+        heavy.source, heavy.profile = a.source, a.profile
+        for _ in range(5):
+            cli.guard_usage.record(self.db.with_suffix('.usage.db'), a.profile, 4096, 12, True, int(g.time.time()), 4)
+        self.assertTrue(heavy.poll())
+        self.assertIsNone(self.advance(heavy, 35))
+        row = g.status(self.db)['tasks'][0]
+        self.assertEqual(row['soloBudget']['requiredGiB'], 12)
+        self.assertFalse(row['projectKnown'])
+        self.free = 18
+        self.assertEqual(self.advance(heavy, 40), 40)
+        self.assertIsNone(self.advance(self.ticket('B'), 90))
+        self.assertNotIn('pairWith', g.status(self.db)['tasks'][1])
 
     def test_external_tsconfig_uses_owning_repo_and_rechecks_both_files(self):
         import subprocess

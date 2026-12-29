@@ -28,6 +28,8 @@ class Scope(NamedTuple):
     wrapped: tuple = ()
     plugin: str = ''
     checked_config: str = ''
+    features: tuple = ()
+    metered: bool = False
 
 
 def _unique(pairs):
@@ -57,13 +59,15 @@ def _config(name):
     return obj, stamp
 
 
-def _single_config(name):
+def _single_config(name, *, require_no_emit=False):
     # 只接受项目内单个独立配置；不递归加载继承树，不展开通配符。
     if not re.fullmatch(r'(?:\./)?[\w.-]+\.json', name):
         raise ValueError('目标不明确')
     obj, stamp = _config(name)
     opts = obj.get('compilerOptions', {})
     if ('extends' in obj or 'references' in obj or not isinstance(opts, dict) or
+            (require_no_emit and opts.get('noEmit') is not True) or
+            any(k in opts for k in ('generateTrace', 'generateCpuProfile', 'declarationDir')) or
             any(k in opts for k in ('outDir', 'outFile', 'tsBuildInfoFile', 'incremental', 'composite',
                                     'plugins', 'paths', 'rootDirs', 'typeRoots', 'baseUrl', 'rootDir'))):
         raise ValueError('目标或产物可能跨项目')
@@ -98,6 +102,7 @@ INFER_SIGNALS = {
     ('dotnet', 'test'): 'test', ('pytest', 'run'): 'test', ('vitest', 'run'): 'test', ('jest', 'run'): 'test',
     **dict.fromkeys(CHECKS, 'check'),
     ('node', 'test'): 'test',
+    ('esbuild', 'bundle'): 'build', ('eslint', 'check'): 'check', ('prettier', 'check'): 'check',
 }
 PYTHONS = ('python', 'python3', 'py')
 POWERSHELL = ('pwsh', 'powershell')
@@ -157,7 +162,7 @@ def _local_path(name):
     return path
 
 
-def local_file(name):
+def local_file(name, *, shared_tool=False):
     path = _local_path(name)
     # 逐级从盘根检查，不先 resolve，避免主动跟随链接或挂载点。
     for directory in reversed(path.parents):
@@ -165,14 +170,14 @@ def local_file(name):
         if not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError('脚本父目录不明确')
     info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+    if (not stat.S_ISREG(info.st_mode) or (not shared_tool and info.st_nlink != 1)
             or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise ValueError('不是独立的普通文件')
     return path, info
 
 
-def _read_local_bytes(name):
-    path, info = local_file(name)
+def _read_local_bytes(name, *, shared_tool=False):
+    path, info = local_file(name, shared_tool=shared_tool)
     if info.st_size > 131072:
         raise ValueError('超出定长读取范围')
     with path.open('rb') as stream:
@@ -324,6 +329,12 @@ def plugin_check(argv):
 
 def _invocation_signal(tool, option):
     option = option.lower()
+    if tool == 'eslint' and option not in ('--fix', '--fix-dry-run'):
+        return 'eslint', 'check'
+    if tool == 'prettier' and option in ('--check', '-c'):
+        return 'prettier', 'check'
+    if tool == 'node' and option == '--test':
+        return 'node', 'test'
     call = tool, '--noEmit' if option == '--noemit' else option
     if tool in ('pytest', 'vitest', 'jest'):
         return tool, 'run'
@@ -368,13 +379,28 @@ def _array_signal(content):
 
 
 def _python_media(content):
-    if 'ffmpeg' not in content.lower():
+    if not any(word in content.lower() for word in ('ffmpeg', 'wave', 'pil', 'soundfile')):
         return None
     try:
         tree = ast.parse(content)
     except (SyntaxError, ValueError, RecursionError):
         return None
     nodes = list(ast.walk(tree))
+    # 音频和图片只在本机标注。需要真实导入与对应调用，不能从文件名或注释推断。
+    modules = {a.asname or a.name: a.name for n in nodes if isinstance(n, ast.Import) for a in n.names}
+    images = {a.asname or a.name for n in nodes if isinstance(n, ast.ImportFrom) and n.module == 'PIL'
+              for a in n.names if a.name == 'Image'}
+    for n in nodes:
+        if not isinstance(n, ast.Call) or not isinstance(n.func, ast.Attribute) or not isinstance(n.func.value, ast.Name):
+            continue
+        owner, method = n.func.value.id, n.func.attr
+        if ((modules.get(owner) == 'wave' and method == 'open')
+                or (modules.get(owner) == 'soundfile' and method in ('read', 'write'))):
+            return 'audio'
+        if owner in images and method in ('open', 'new', 'fromarray'):
+            return 'image'
+    if 'ffmpeg' not in content.lower():
+        return None
     parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
     bindings, reads, assignments = Counter(), Counter(), {}
     for node in nodes:
@@ -450,9 +476,23 @@ def _python_media(content):
     return media
 
 
+# 特征只说明出现过哪些操作；不把匹配文本、参数、路径、文件数量或脚本名交给模型。
+SCRIPT_FEATURES = {
+    'reads': r'\b(?:readFile(?:Sync)?|read_text|read_bytes)\s*\(',
+    'writes': r'\b(?:writeFile(?:Sync)?|write_text|write_bytes|copyfile|mkdirSync)\s*\(|--basetemp\b|\b(?:outfile|outdir)\s*:',
+    'launches': r'\b(?:subprocess\.\w+|spawn(?:Sync)?|execFile(?:Sync)?)\s*\(',
+    'arguments': r'\b(?:sys|process)\.argv\b',
+    'changesDirectory': r'\b(?:os|process)\.chdir\s*\(',
+    'entryPoints': r'\bentryPoints\s*:',
+}
+
+
 def _script_signal(tool, content, forwarded, legacy):
     # 只取有操作的固定词法线索，不执行或完整解析解释器语言。
     content = re.sub(r'(?m)^[ \t]*(?:#|//).*', '', content)
+    if tool == 'node' and re.search(r'''['"]esbuild['"]''', content) and re.search(
+            r'''\bbuild(?:Sync)?\s*\(\s*\{''', content) and re.search(r'\bentryPoints\s*:', content):
+        return 'esbuild', 'bundle'
     if legacy:
         for call, (_, pattern) in SIGNALS.items():
             if re.search(pattern, content, re.I):
@@ -494,6 +534,91 @@ def _script_signal(tool, content, forwarded, legacy):
     # 无法核实工具和操作时不再只凭 subprocess.run 请求模型猜用途。
     if launched and tool in PYTHONS:
         return _array_signal(content)
+
+
+def _pytest_targets(content, script):
+    # 只匹配完整语法树，不执行脚本。遇到额外语句、动态参数或未知输出就退回用途提示。
+    if 'pytest.main' not in content or len(content) > 8192 or any(os.getenv(key) for key in (
+            'PYTEST_ADDOPTS', 'PYTEST_PLUGINS', 'PYTHONPATH')):
+        return None
+    nodes = ast.parse(content).body
+    if not nodes:
+        return None
+    imports = []
+    while nodes and isinstance(nodes[0], (ast.Import, ast.ImportFrom)):
+        imports.append(ast.unparse(nodes.pop(0)))
+    if 'import pytest' not in imports or set(imports) - {'import pytest', 'import sys', 'import os', 'from pathlib import Path'}:
+        return None
+    match nodes:
+        case [*setup, ast.Raise(exc=ast.Call(func=ast.Name(id='SystemExit'), keywords=[], args=[
+                ast.Call(func=ast.Attribute(value=ast.Name(id='pytest'), attr='main'), keywords=[],
+                         args=[ast.List(elts=options)])]), cause=None)]:
+            pass
+        case _:
+            return None
+    if not setup:
+        return [o.value for o in options] if all(isinstance(o, ast.Constant) and isinstance(o.value, str) for o in options) else None
+    # 隔离测试可切换到脚本目录，但输入和配置必须来自当前项目，临时输出必须按进程分开。
+    if len(setup) not in (4, 5) or not Path(script).is_absolute():
+        return None
+    scratch, project, change, *rest = setup
+    if (ast.unparse(scratch) != 'scratch = Path(__file__).resolve().parent' or ast.unparse(change) != 'os.chdir(scratch)'
+            or not {'import sys', 'import os', 'from pathlib import Path'} <= set(imports)):
+        return None
+    match project:
+        case ast.Assign(targets=[ast.Name(id='root')], value=ast.Call(func=ast.Name(id='Path'),
+                        args=[ast.Constant(value=str(path))], keywords=[])) if Path(path) == Path.cwd():
+            pass
+        case _:
+            return None
+    if len(rest) == 2 and not re.fullmatch(r"os\.environ\.pop\('[A-Z_]+', None\)", ast.unparse(rest[0])):
+        return None
+    match rest[-1]:
+        case ast.Assign(targets=[ast.Name(id='args')], value=ast.BoolOp(op=ast.Or(), values=[source, ast.List(elts=targets)])) if ast.unparse(source) == 'sys.argv[1:]':
+            pass
+        case _:
+            return None
+    flags = [ast.unparse(o) for o in options]
+    if (len(flags) < 5 or flags[:3] != ["'-c'", "str(root / 'pyproject.toml')", "'--basetemp'"]
+            or not re.fullmatch(r"str\(scratch / f'[\w-]+\{os\.getpid\(\)\}'\)", flags[3])
+            or set(flags[4:-1]) - {"'--tb=short'", "'-q'"} or flags[-1] != '*args'):
+        return None
+    local_file('pyproject.toml')
+    names = []
+    for target in targets:
+        match = re.fullmatch(r"str\(root / '([\w./-]+\.py)'\)(?: \+ '((?:::\w+)+)')?", ast.unparse(target))
+        if not match:
+            return None
+        names.append(match[1] + (match[2] or ''))
+    return names
+
+
+def _wrapped_test(tool, script, content, definition):
+    # 只有完整的、无转发的单步测试可以借用目标项目；不能只凭脚本名或命令片段。
+    try:
+        if tool in PYTHONS:
+            names = _pytest_targets(content, script)
+            if not names or len(names) > 16:
+                return None
+            stamps = []
+            for name in names:
+                if not re.fullmatch(r'[\w./-]+\.py(?:::\w+)*', name) or name.startswith('-'):
+                    return None
+                path = _ts_input(name.split('::', 1)[0], Path.cwd())
+                _, info = local_file(str(path))
+                stamps.append((info.st_ino, info.st_size, info.st_mtime_ns))
+            if 'os.chdir' in content:
+                stamps.append(_read_script('pyproject.toml')[1])
+            return Scope('medium' if len(names) == 1 and 'os.chdir' not in content else 'heavy',
+                         'test', '指定文件测试', digest([definition, stamps]), wrapped=('pytest', *names))
+        if tool == 'node' and len(content) <= 4096:
+            match = re.fullmatch(r'''\s*const\s*\{\s*execFileSync\s*\}\s*=\s*require\(['"]node:child_process['"]\);\s*'''
+                                 r'''execFileSync\(process\.execPath,\s*\[['"]--test['"],\s*['"]([\w./-]+\.[cm]?js)['"]\]\);?\s*''', content)
+            if match:
+                words = ['node', '--test', match[1]]
+                return _file_check(words, definition)._replace(wrapped=tuple(words))
+    except (SyntaxError, OSError, ValueError, RuntimeError, OverflowError):
+        return None
 
 
 def script_hint(tool, args, base, *, media_only=False):
@@ -546,7 +671,7 @@ def script_hint(tool, args, base, *, media_only=False):
     except (OSError, ValueError, RuntimeError):
         return base
     if tool in PYTHONS and not (direct and 'AGENT_GUARD_TURN' in content) and (media := _python_media(content)):
-        return Scope('heavy', media, '范围未知', digest([base.definition, stamp]))
+        return Scope('heavy', media, '范围未知', digest([base.definition, stamp]), metered=True)
     if media_only:
         return base
     if tool in POWERSHELL:
@@ -561,7 +686,11 @@ def script_hint(tool, args, base, *, media_only=False):
     if (tool == 'node' and re.search(r'\bspawnSync\s*\(', content)
             and len(re.findall(r'\b(?:Date|performance)\.now\(\)', content)) >= 2
             and not any(re.search(p, content, re.I) for _, p in SIGNALS.values())):
-        return Scope('heavy', 'benchmark', '范围未知', digest([base.definition, stamp]))
+        return Scope('heavy', 'benchmark', '范围未知', digest([base.definition, stamp]), metered=True)
+    if direct and tool in (*PYTHONS, 'node'):
+        checked = _wrapped_test(tool, args[0], content, digest([base.definition, stamp]))
+        if checked:
+            return checked
     call = _script_signal(tool, content, forwarded, legacy)
     if call:
         purpose = INFER_SIGNALS[call] if call in INFER_SIGNALS else SIGNALS[call][0]
@@ -576,9 +705,13 @@ def script_hint(tool, args, base, *, media_only=False):
             tcp = re.search(r'\b(?:createServer|serve_forever|(?:Threading)?HTTPServer|uvicorn\.run|listen)\s*\(',
                             content, re.I)
             readiness = 'tcp' if tcp and 'AGENT_GUARD_READY_FILE' not in content else 'file'
-        return Scope('heavy', purpose, '脚本用途待核实', digest([base.definition, stamp]), (tool, *call), readiness)
+        features = ()
+        if tool in (*PYTHONS, 'node') and entry != '-c':
+            features = tuple(key for key, pattern in SCRIPT_FEATURES.items() if re.search(pattern, content))
+        return Scope('heavy', purpose, '脚本用途待核实', digest([base.definition, stamp]), (tool, *call), readiness,
+                     features=features)
     # 不提交模型不等于不核对入口；动态脚本在排队期间也可能被替换。
-    return base._replace(definition=digest([base.definition, stamp]))
+    return base._replace(definition=digest([base.definition, stamp]), metered=tool in (*PYTHONS, 'node'))
 
 
 def shell_scope(args, base):
@@ -794,6 +927,73 @@ def broker_scope(argv):
     return Scope('heavy', 'pi-' + stage, '已核实插件验收', digest([unknown.definition, stamp]), plugin=plugin)
 
 
+def _tool_stamp(entry, tool):
+    # pnpm 只允许项目内标准虚拟仓指向同名工具。硬链接例外只用于读取工具，不适用于源码或配置。
+    modules = Path.cwd() / 'node_modules'
+    package = modules / tool
+    if modules.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError('依赖目录是链接')
+    if package.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        target = Path(os.readlink(package).removeprefix('\\\\?\\'))
+        parts = target.relative_to(modules / '.pnpm').parts
+        if len(parts) != 3 or not parts[0].startswith(tool + '@') or parts[1:] != ('node_modules', tool):
+            raise ValueError('工具链接目标不明确')
+        entry = target / entry.absolute().relative_to(package)
+    raw = _read_local_bytes(str(entry), shared_tool=True)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _file_check(words, definition):
+    """只认列明的文件，不执行工具、不展开目录或脚本。包脚本也走同一条规则。"""
+    if not words:
+        return None
+    tool, *args = words
+    stamp = None
+    if tool == 'node' and args:
+        # Node 启动器的首个参数是工具本身，不能把工具文件当测试目标。
+        entry = Path(args[0])
+        try:
+            relative = entry.absolute().relative_to(Path.cwd()).as_posix()
+        except ValueError:
+            return None
+        binary = {'node_modules/eslint/bin/eslint.js': 'eslint',
+                  'node_modules/prettier/bin/prettier.cjs': 'prettier'}.get(relative)
+        if binary:
+            stamp = _tool_stamp(entry, binary)
+            args.pop(0)
+            tool = binary
+        elif args[0] == '--experimental-vm-modules':
+            args.pop(0)
+    if tool == 'node' and args[:1] == ['--test']:
+        args.pop(0)
+        if args[:1] == ['--test-concurrency=1']:
+            args.pop(0)
+        activity = 'test'
+    elif tool == 'prettier' and args[:1] in (['--check'], ['-c']):
+        args.pop(0)
+        activity = 'check'
+    elif tool == 'eslint':
+        activity = 'check'
+    else:
+        return None
+    if not 1 <= len(args) <= 32 or os.getenv('NODE_OPTIONS') or os.getenv('NODE_V8_COVERAGE'):
+        raise ValueError('目标或环境不明确')
+    files = []
+    for name in args:
+        if (name.startswith(('-', '@', '!')) or not re.fullmatch(r'[\w./\\: -]{1,512}', name)
+                or not re.search(r'\.(?:[mc]?[jt]sx?|vue|svelte|json|css|md)$', name, re.I)):
+            raise ValueError('非单文件检查')
+        path = _ts_input(name, Path.cwd())
+        if not path.is_file():
+            raise ValueError('未找到检查目标')
+        info = path.stat()
+        files.append((info.st_ino, info.st_size, info.st_mtime_ns))
+    # 指定多份测试文件也可能是完整套件；可识别目标，不因此降低负载级别。
+    category = 'heavy' if len(files) > (1 if activity == 'test' else 8) else 'medium'
+    return Scope(category, activity, '指定文件检查' if activity == 'check' else '指定文件测试',
+                 digest([definition, stamp, files]))
+
+
 def inspect(argv, category, activity):
     """普通命令沿用 CLI 判定；只把能独立核对的包装命令作为单项目检查。"""
     tool = Path(argv[0]).stem.lower()
@@ -802,6 +1002,16 @@ def inspect(argv, category, activity):
     if category == 'medium' and tool in ('go', 'cargo') and activity == 'command':
         source = '指定包检查'
     base = Scope(category, activity, source, digest(argv))
+    if category != 'service' and (tool in ('eslint', 'prettier') or (tool == 'node' and args and
+            (args[0] == '--experimental-vm-modules' or Path(args[0]).name.lower() in ('eslint.js', 'prettier.cjs')))):
+        try:
+            checked = _file_check([tool, *args], base.definition)
+            if checked:
+                return checked
+        except (OSError, ValueError, RuntimeError):
+            return Scope('heavy', 'command', '范围未知', base.definition)
+        if tool != 'node':
+            return Scope('heavy', 'command', '范围未知', base.definition)
     if category == 'medium' and activity == 'check' and Path(argv[0]).name.lower() in ('tsc', 'tsc.cmd', 'tsc.exe'):
         return _external_ts_check(args, base)
     if tool in ('bash', 'sh') and category == 'heavy':
@@ -849,6 +1059,13 @@ def inspect(argv, category, activity):
             words = script.split()
             if category == 'service' and words and builtin_server(words[0], words[1:]):
                 return base._replace(definition=digest([argv, stamps]))
+            checked = _file_check(words, digest([argv, stamps]))
+            if checked:
+                return checked
+            if (name in ('check', 'typecheck', 'type-check') and len(words) == 3
+                    and words[0] == 'tsc' and words[1] in ('-p', '--project')):
+                stamps.append(_single_config(words[2], require_no_emit=True))
+                return Scope('medium', 'check', '单项目类型检查', digest([argv, stamps]))
             if words and words[0] in SCRIPTS:
                 return script_hint(words[0], words[1:], Scope('heavy', activity, '范围未知', digest([argv, stamps])))
             purpose = intent(tool, tuple(words))
@@ -950,6 +1167,12 @@ class Review:
             return
         choices = PURPOSES if self.candidate == 'infer' else (self.candidate,)
         summary = dict(tool=tool, invocation=[checker, option], targets=1, candidates=[*choices, 'unknown'])
+        if self.evidence.features:
+            if (tool not in (*PYTHONS, 'node') or type(self.evidence.features) is not tuple
+                    or any(type(key) is not str or key not in SCRIPT_FEATURES for key in self.evidence.features)):
+                self.reply = time.monotonic(), 'invalid'
+                return
+            summary['features'] = [key for key in SCRIPT_FEATURES if key in self.evidence.features]
 
         def ask():
             try:

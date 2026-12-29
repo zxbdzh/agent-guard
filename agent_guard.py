@@ -451,6 +451,7 @@ UNKNOWN_COMMAND_ACTIONS = {
     'dotnet': ('build', 'test', 'run', 'publish'), 'cmake': ('--build',), 'ninja': (),
     'pytest': (), 'vitest': ('run',), 'jest': (), 'tsc': ('--noEmit',), 'vue-tsc': ('--noEmit',),
     'svelte-check': (), 'vite': ('build',), 'electron-builder': (), 'pyinstaller': (),
+    'eslint': (), 'prettier': ('--check',), 'git': ('commit', 'status', 'diff'),
 }
 _UNKNOWN_COMMANDS = {UNKNOWN_COMMAND, *UNKNOWN_COMMAND_ACTIONS,
                      *(f'{tool} {action}' for tool, actions in UNKNOWN_COMMAND_ACTIONS.items() for action in actions)}
@@ -471,8 +472,10 @@ _AI_HISTORY = {
 _UNKNOWN_AI = {_NO_AI_HINT, _UNKNOWN_AI_STATE, *_AI_HISTORY.values()}
 _UNKNOWN_REASONS = {
     'audio': '识别到音频处理，脚本的实际工作量未核实',
+    'image': '识别到图像处理，脚本的实际工作量未核实',
     'ffmpeg': '识别到媒体处理，脚本的实际工作量未核实',
     'wsl': 'WSL 或其包装入口的执行范围未核实',
+    'Git 钩子待核实': 'Git 提交可能执行钩子，工作量未核实',
     '模型建议，范围未核实': '用途建议不足以核实执行范围',
     '自定义检查待识别': '自定义检查入口尚未复核，执行范围未核实',
     '自定义构建待识别': '自定义构建入口尚未复核，执行范围未核实',
@@ -488,7 +491,7 @@ def known_scope(item):
         return False
     # 统计与调度沿用同一份范围依据；用途建议本身不代表核实了工作量。
     return item.get('source') in ('命令范围', '指定包检查', '单项目类型检查', '完整构建或打包', '单步局部测试',
-                                  '单插件加载检查', '已核实插件验收', *AI_VERIFIED)
+                                  '单插件加载检查', '已核实插件验收', '指定文件检查', '指定文件测试', '已核实 Git 操作', *AI_VERIFIED)
 
 
 def _clean_recognition_days(days, today):
@@ -577,7 +580,7 @@ def _record_recognition(state, item):
         ai = _NO_AI_HINT if ai_reason is None and source == '范围未知' else _UNKNOWN_AI_STATE
     fallback = 'no-hint' if ai == _NO_AI_HINT else 'unverified'
     activity = item.get('activity')
-    key = activity if activity in ('audio', 'ffmpeg') else source
+    key = activity if activity in ('audio', 'image', 'ffmpeg') else source
     reason = _UNKNOWN_REASONS.get('wsl' if item.get('kind') == 'wsl' else key, _UNKNOWN_REASONS[fallback])
     record = dict(project=project if _safe_project_name(project) else UNKNOWN_PROJECT, at=at,
                   command=command if type(command) is str and command in _UNKNOWN_COMMANDS else UNKNOWN_COMMAND,
@@ -602,6 +605,8 @@ def conflict(active, item):
         return '服务启动期间单独运行'
     if any(q.get('activity') in ('dev-build', 'rebuild') for q in (active, item)):
         return '开发编译期间单独运行'
+    if any(q.get('activity') == 'git-commit' for q in (active, item)):
+        return 'Git 提交及钩子单独运行'
     if not active.get('project'):
         return '运行项和本项归属不明，单独运行' if not item.get('project') else '运行项归属不明，单独运行'
     if not item.get('project'):
